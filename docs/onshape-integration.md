@@ -12,6 +12,8 @@ The connection is shared by the workspace. Tokens are stored in private redb rec
 
 | Optional API host setting | Purpose |
 | --- | --- |
+| `ONSHAPE_ANNUAL_CALL_BUDGET` | Maximum local data requests per UTC calendar year, default 2,000 |
+| `ONSHAPE_DAILY_CALL_BUDGET` | Maximum local data requests per UTC day, default 100 |
 | `ONSHAPE_BASE_URL` | Defaults to `https://cad.onshape.com` |
 | `ONSHAPE_OAUTH_SCOPES` | Defaults to `OAuth2Read` |
 | `ONSHAPE_OAUTH_AUTHORIZATION_URL`, `ONSHAPE_OAUTH_TOKEN_URL` | Override the provider authorization and token URLs |
@@ -19,16 +21,20 @@ The connection is shared by the workspace. Tokens are stored in private redb rec
 
 ## Import
 
-POST `/api/onshape/document-refs` with a document `url` and optional `label`, `seasonId`, `projectId`, `subsystemId` or `mechanismId`. Use the returned `item.id` as `documentRefId`. GET `/api/onshape/import-estimate?documentRefId=…&syncLevel=bom` reports the expected calls, cache state and warnings. POST `/api/onshape/import-runs` with `documentRefId` and `syncLevel` to run the import.
+POST `/api/onshape/document-refs` with a document `url` and optional `label`, `seasonId`, `projectId`, `subsystemId` or `mechanismId`. Use the returned `item.id` as `documentRefId`. GET `/api/onshape/import-estimate?documentRefId=…&syncLevel=bom` reports the expected calls, cache state and warnings. POST `/api/onshape/import-runs` with `documentRefId` and `syncLevel` to run the import. Pass the displayed `callsEstimated` as the optional nonnegative integer `maxCalls` to reject cost increases. A value of zero allows only cache hits and link-only jobs. Imports on the shared connection run sequentially and recheck the estimate after waiting. HTTP 409 means the budget or submitted limit no longer covers the import. Refresh the estimate before trying again.
 
 | Level | Requests on a cache miss | Result |
 | --- | --- | --- |
 | `link_only` | None | A recorded job with no snapshot |
 | `shallow` | Document metadata | A metadata snapshot |
-| `bom` | Document metadata and assembly BOM | Assembly and part records |
+| `bom` | Assembly BOM, plus document metadata on first import | Assembly and part records |
 | `deep_release` | Fresh metadata and assembly BOM | A local manufacturing release snapshot |
 
-BOM and release imports require an element ID. A release snapshot does not change or approve a release in Onshape. Draft workspace entries expire from the import cache after five minutes. Versions and microversions can reuse saved snapshots indefinitely. A cache hit reuses the snapshot ID and records zero provider calls.
+BOM and release imports require an element ID. A release snapshot does not change or approve a release in Onshape. Draft workspace entries expire from the import cache after five minutes. Versions and microversions can reuse saved snapshots indefinitely. A cache hit reuses the snapshot ID and records zero provider calls. A later BOM refresh keeps the previous snapshot label and requests only the assembly. Use a fresh shallow or release import to pick up a renamed document.
+
+Choose the caps against the application owner’s remaining [Onshape quota](https://onshape-public.github.io/docs/auth/limits/), including other applications and the actual provider reset date. A zero or invalid integer cap prevents network imports. The API reserves each data request in redb before dispatch, including failed attempts. Local counts exclude OAuth exchanges and other applications. A failed import never replaces a successful snapshot. The run history distinguishes provider quota errors (402) and rate limits (429).
+
+For scheduled imports, see the [meeting worker](meeting-automation.md).
 
 ## Inspect results
 
@@ -37,6 +43,6 @@ All paths below use GET under `/api/onshape`.
 - `/overview` summarizes the connection, references, runs, jobs and latest snapshot.
 - `/document-refs`, `/snapshots`, `/cad-tree` and `/parts` expose references and imported objects.
 - `/import-runs`, `/import-runs/{id}`, `/sync-jobs`, `/sync-jobs/{id}`, `/sync-jobs/{id}/issues` and `/warnings` expose import history and diagnostics.
-- `/budget` reports local call counts. These counts are advisory and do not include calls from other applications.
+- `/budget` reports the local caps and attempt counts. The field `dailySoftBudget` carries the enforced daily cap.
 
 See the [import contract](onshape/import-contract.md) for accepted payloads and identity limits. Offline tests cover normalization, permissions and link-only jobs. A real OAuth callback and BOM request require a configured provider account.

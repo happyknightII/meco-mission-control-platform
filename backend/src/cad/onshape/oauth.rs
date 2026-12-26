@@ -196,13 +196,12 @@ fn client() -> Result<reqwest::Client> {
         .map_err(|_| ApiError::Internal)
 }
 
-async fn json_response(request: reqwest::RequestBuilder) -> Result<Value> {
+pub(super) async fn decode(response: reqwest::Result<reqwest::Response>) -> Result<Value> {
     let fail = || ApiError::Conflict("Onshape API request failed.");
-    let mut response = request
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|_| fail())?;
+    let mut response = response.map_err(|_| fail())?;
+    if !response.status().is_success() {
+        return Err(fail());
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| fail())? {
         if bytes.len() + chunk.len() > 16 << 20 {
@@ -239,7 +238,7 @@ async fn exchange(store: Arc<Store>, code: Option<&str>) -> Result<Value> {
         ]);
         Some(old.to_owned())
     };
-    let data = json_response(client()?.post(url).form(&form)).await?;
+    let data = decode(client()?.post(url).form(&form).send().await).await?;
     let access = required(&data, "access_token")?;
     let expires = data["expires_in"]
         .as_i64()
@@ -270,7 +269,7 @@ pub(super) async fn refresh(
     ))
 }
 
-pub(super) async fn fetch(store: Arc<Store>, path: &str) -> Result<Value> {
+pub(super) async fn prepare(store: Arc<Store>, path: &str) -> Result<reqwest::RequestBuilder> {
     require_external(&store)?;
     let token = {
         let _guard = TOKEN_UPDATE.lock().await;
@@ -282,5 +281,5 @@ pub(super) async fn fetch(store: Arc<Store>, path: &str) -> Result<Value> {
         }
     };
     let url = endpoint(&format!("{}{path}", base()))?;
-    json_response(client()?.get(url).bearer_auth(required(&token, "access")?)).await
+    Ok(client()?.get(url).bearer_auth(required(&token, "access")?))
 }

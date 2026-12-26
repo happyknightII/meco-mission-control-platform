@@ -112,54 +112,133 @@ async fn link(
     Ok((StatusCode::CREATED, Json(result)))
 }
 
-fn expected(level: &str) -> Result<u32> {
-    match level {
-        "link_only" => Ok(0),
-        "shallow" => Ok(1),
-        "bom" => Ok(2),
-        "deep_release" => Ok(2),
-        _ => Err(ApiError::bad("Invalid Onshape sync level.")),
-    }
+// Serialize the shared provider connection, without blocking ordinary workspace writes.
+static IMPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ImportPlan {
+    cached_id: Option<Value>,
+    label: Value,
+    metadata: bool,
+    bom: bool,
+    estimate: Value,
 }
 
-fn cached<'a>(d: &'a Collections, reference: &Value, level: &str) -> Option<&'a Value> {
-    if matches!(level, "link_only" | "deep_release") {
-        return None;
+fn plan(
+    d: &Collections,
+    reference: &Value,
+    level: &str,
+    submission: Option<&Value>,
+) -> Result<ImportPlan> {
+    if !matches!(level, "link_only" | "shallow" | "bom" | "deep_release") {
+        return Err(ApiError::bad("Invalid Onshape sync level."));
     }
-    d["onshapeSnapshots"].iter().find(|s| {
-        s["item"]["onshapeDocumentRefId"] == reference["id"]
-            && (level == "shallow" || s["bom"] == true)
-            && (reference["referenceType"] != "workspace"
-                || s["expires"].as_i64().unwrap_or_default() > Utc::now().timestamp())
-    })
-}
-
-fn estimate(d: &Collections, reference: &Value, level: &str) -> Result<Value> {
-    let calls = expected(level)?;
-    let mut warnings = Vec::new();
     let immutable = reference["referenceType"] != "workspace";
-    if !immutable && calls > 0 {
+    let mut warnings = Vec::new();
+    if !immutable && level != "link_only" {
         warnings.push("workspace_reference_not_immutable")
     }
     if reference["elementId"].is_null() {
         warnings.push("missing_element_id")
     }
-    let cache = if calls == 0 {
+    let mut snapshots = d["onshapeSnapshots"]
+        .iter()
+        .filter(|s| s["item"]["onshapeDocumentRefId"] == reference["id"])
+        .peekable();
+    let previous = snapshots.peek().copied();
+    let cached = if matches!(level, "bom" | "shallow") {
+        let now = Utc::now().timestamp();
+        snapshots.find(|s| {
+            (level == "shallow" || s["bom"] == true)
+                && (immutable || s["expires"].as_i64().unwrap_or_default() > now)
+        })
+    } else {
+        None
+    };
+    let cache = if level == "link_only" {
         "not_required"
-    } else if cached(d, reference, level).is_some() {
+    } else if cached.is_some() {
         "hit"
     } else {
         "miss"
     };
-    Ok(
-        json!({"documentRefId":reference["id"],"syncLevel":level,"callsEstimated":calls,"allowCached":level!="deep_release","requireFresh":level=="deep_release","immutableReference":immutable,
-        "referenceType":reference["referenceType"],"cacheStatus":cache,"perSyncSoftBudget":25,"budgetAllowsSync":true,"warnings":warnings}),
-    )
+    // A BOM refresh only needs the existing display label, not a second provider read.
+    let label = previous
+        .map(|s| &s["item"]["label"])
+        .unwrap_or(&reference["label"])
+        .clone();
+    let metadata = cache == "miss" && (level != "bom" || previous.is_none());
+    let bom = cache == "miss" && level != "shallow";
+    let calls = u64::from(metadata) + u64::from(bom);
+    let usage = budget(d);
+    let allowed = fits(&usage, calls);
+    if let Some(input) = submission {
+        let max_calls = input
+            .get("maxCalls")
+            .map(|v| {
+                v.as_u64()
+                    .ok_or(ApiError::bad("maxCalls must be a nonnegative integer."))
+            })
+            .transpose()?;
+        if !allowed {
+            return Err(ApiError::Conflict("Onshape call budget exceeded."));
+        }
+        if max_calls.is_some_and(|limit| calls > limit) {
+            return Err(ApiError::Conflict(
+                "Onshape call estimate increased. Review the new estimate.",
+            ));
+        }
+    }
+    if !allowed {
+        warnings.push("local_call_budget_exceeded");
+    }
+    Ok(ImportPlan {
+        cached_id: cached.map(|s| s["id"].clone()),
+        label,
+        metadata,
+        bom,
+        estimate: json!({"documentRefId":reference["id"],"syncLevel":level,"callsEstimated":calls,"allowCached":level!="deep_release","requireFresh":level=="deep_release","immutableReference":immutable,
+        "referenceType":reference["referenceType"],"cacheStatus":cache,"perSyncSoftBudget":usage["perSyncSoftBudget"],"budgetAllowsSync":allowed,"warnings":warnings}),
+    })
+}
+
+fn fits(usage: &Value, calls: u64) -> bool {
+    [
+        ("callsUsedToday", "dailySoftBudget"),
+        ("callsUsedThisYear", "annualCallBudget"),
+    ]
+    .into_iter()
+    .all(|(used, cap)| {
+        calls
+            <= usage[cap]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(usage[used].as_u64().unwrap_or(0))
+    })
+}
+
+// Commit before sending, so a disconnect or restart cannot silently reuse quota.
+fn charge_attempt(d: &mut Collections) -> Result<Value> {
+    let mut usage = budget(d);
+    if !fits(&usage, 1) {
+        return Err(ApiError::Conflict("Onshape call budget exceeded."));
+    }
+    for key in ["callsUsedToday", "callsUsedThisMonth", "callsUsedThisYear"] {
+        usage[key] = json!(usage[key].as_u64().unwrap_or(0) + 1);
+    }
+    usage["updatedAt"] = json!(now());
+    *rows(d, "onshapeBudget") = vec![usage].into();
+    Ok(Value::Null)
+}
+
+fn configured_cap(key: &str, default: u32) -> u32 {
+    setting(key).map_or(default, |v| v.parse().unwrap_or(0))
 }
 
 fn budget(d: &Collections) -> Value {
-    let mut value=d["onshapeBudget"].first().cloned().unwrap_or_else(||json!({"id":"onshape","organizationId":null,"planType":"unknown","annualCallBudget":null,"monthlyCallBudget":null,"dailySoftBudget":100,"perSyncSoftBudget":25,
+    let mut value=d["onshapeBudget"].first().cloned().unwrap_or_else(||json!({"id":"onshape","organizationId":null,"planType":"unknown","monthlyCallBudget":null,"perSyncSoftBudget":25,
         "callsUsedToday":0,"callsUsedThisMonth":0,"callsUsedThisYear":0,"warningThresholdPercent":70,"hardStopThresholdPercent":90,"lastRateLimitRemaining":null,"lastResetAt":null,"createdAt":now(),"updatedAt":now()}));
+    value["annualCallBudget"] = json!(configured_cap("ONSHAPE_ANNUAL_CALL_BUDGET", 2000));
+    value["dailySoftBudget"] = json!(configured_cap("ONSHAPE_DAILY_CALL_BUDGET", 100));
     let date = now();
     for (field, prefix) in [
         ("callsUsedToday", 10),
@@ -205,7 +284,7 @@ async fn read(
             "document-refs"=>json!({"items":docs}),
             "import-estimate"=>{
                 let document=find(docs,q.get("documentRefId").ok_or(ApiError::bad("Missing document reference."))?)?;
-                json!({"item":estimate(d,document,q.get("syncLevel").map(String::as_str).unwrap_or(""))?})
+                json!({"item":plan(d,document,q.get("syncLevel").map(String::as_str).unwrap_or(""),None)?.estimate})
             }
             "import-runs"=>json!({"items":field("item")}),
             "sync-jobs"=>json!({"items":field("job")}),
@@ -444,6 +523,7 @@ async fn import(
 ) -> Result<(StatusCode, Json<Value>)> {
     mentor(&user)?;
     require_external(&store)?;
+    let _guard = IMPORT.lock().await;
     let ws = store.read()?;
     let reference = find(
         &ws.data["onshapeDocuments"],
@@ -451,19 +531,27 @@ async fn import(
     )?
     .clone();
     let level = required(&input, "syncLevel")?.to_owned();
-    let estimate = estimate(&ws.data, &reference, &level)?;
-    let prior = cached(&ws.data, &reference, &level).map(|s| s["id"].clone());
+    let ImportPlan {
+        cached_id: prior,
+        mut label,
+        metadata,
+        bom,
+        estimate,
+    } = plan(&ws.data, &reference, &level, Some(&input))?;
+    drop(ws);
     let hit = prior.is_some();
     let run = id();
     let started = now();
     let mut logs = vec![];
     let mut graph = Graph::default();
     let mut failure = None;
-    let mut label = reference["label"].clone();
-    if level != "link_only" {
+    if metadata || bom {
         let document = required(&reference, "documentId")?;
-        let mut endpoints = vec![format!("/api/v10/documents/{document}")];
-        if level != "shallow" {
+        let mut endpoints = Vec::new();
+        if metadata {
+            endpoints.push(format!("/api/v10/documents/{document}"));
+        }
+        if bom {
             let element = required(&reference, "elementId")?;
             let (mode, key) = match text(&reference["referenceType"]) {
                 "version" => ("v", "versionId"),
@@ -477,20 +565,28 @@ async fn import(
         }
         for endpoint in endpoints {
             let before = now();
-            let result = if hit {
-                Ok(Value::Null)
-            } else {
-                oauth::fetch(store.clone(), &endpoint).await
+            let request = match oauth::prepare(store.clone(), &endpoint).await {
+                Ok(req) => req,
+                Err(_) => {
+                    failure = Some("Onshape connection unavailable. Check the credentials.");
+                    break;
+                }
             };
-            logs.push(json!({"id":id(),"importRunId":run,"endpoint":endpoint,"method":"GET","usedCache":hit,"requestStartedAt":before,"requestCompletedAt":now(),
-                "statusCode":if result.is_ok(){200}else{502},"responseHeadersJson":{}}));
+            let ledger = store.clone();
+            blocking(move || ledger.mutate(charge_attempt)).await?;
+            let response = request.send().await;
+            let status = response.as_ref().ok().map(|r| r.status().as_u16());
+            let result = oauth::decode(response).await;
+            logs.push(json!({"id":id(),"importRunId":run,"endpoint":endpoint,"method":"GET","usedCache":false,"requestStartedAt":before,"requestCompletedAt":now(),
+                "statusCode":status,"responseHeadersJson":{}}));
             let Ok(data) = result else {
-                failure = Some("Onshape sync failed. Check the connection and document access.");
+                failure = Some(match status {
+                    Some(402) => "Onshape annual quota exhausted.",
+                    Some(429) => "Onshape rate limit reached. Try again later.",
+                    _ => "Onshape sync failed. Check the connection and document access.",
+                });
                 break;
             };
-            if hit {
-                continue;
-            }
             if endpoint.ends_with("/bom") {
                 let root = data
                     .get("rootAssembly")
@@ -525,11 +621,7 @@ async fn import(
     };
     let result=blocking(move||store.mutate(|d|{
         let finished=now();
-        let calls=if hit{0}else{logs.len()};
-        let mut usage=budget(d);
-        for key in ["callsUsedToday","callsUsedThisMonth","callsUsedThisYear"]{usage[key]=json!(usage[key].as_u64().unwrap_or(0)+calls as u64)}
-        usage["updatedAt"]=json!(finished);
-        *rows(d,"onshapeBudget")=vec![usage].into();
+        let calls=logs.len();
         let mut snapshot=prior;
         if !hit&&level!="link_only"&&failure.is_none(){
             let uid=id();

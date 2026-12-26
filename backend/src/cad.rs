@@ -156,6 +156,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_import_survives_restart_and_stale_prices_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.redb");
+        let store = Store::open(&path, None).unwrap();
+        store.mutate(|d| {
+            rows(d,"onshapeDocuments").push(json!({"id":"robot","documentId":"doc","workspaceId":"work","referenceType":"workspace","elementId":"assembly"}));
+            rows(d,"onshapeSnapshots").push(json!({"id":"metadata","item":{"id":"metadata","onshapeDocumentRefId":"robot","label":"Robot"},"bom":false,"expires":Utc::now().timestamp()+300}));
+            rows(d,"onshapeSnapshots").push(json!({"id":"saved","item":{"id":"saved","onshapeDocumentRefId":"robot","label":"Robot"},"bom":true,"expires":Utc::now().timestamp()+300}));
+            Ok(Value::Null)
+        }).unwrap();
+        drop(store);
+        let api = app(dir.path());
+        let estimate = "/api/onshape/import-estimate?documentRefId=robot&syncLevel=bom";
+        let post = "/api/onshape/import-runs";
+        let input = json!({"documentRefId":"robot","syncLevel":"bom","maxCalls":0});
+        assert_eq!(
+            request(&api, estimate, Value::Null, 200).await["item"]["callsEstimated"],
+            0
+        );
+        let run = request(&api, post, input.clone(), 201).await;
+        assert_eq!(run["result"]["snapshotId"], "saved");
+        assert_eq!(run["result"]["callsUsed"], 0);
+        drop(api);
+        let store = Store::open(&path, None).unwrap();
+        store
+            .mutate(|d| {
+                rows(d, "onshapeSnapshots")[1]["expires"] = json!(0);
+                Ok(Value::Null)
+            })
+            .unwrap();
+        drop(store);
+        let api = app(dir.path());
+        assert_eq!(
+            request(&api, estimate, Value::Null, 200).await["item"]["callsEstimated"],
+            1
+        );
+        request(&api, post, input, 409).await;
+        drop(api);
+        let store = Store::open(&path, None).unwrap();
+        store
+            .mutate(|d| {
+                rows(d, "onshapeBudget")
+                    .push(json!({"callsUsedThisYear":u32::MAX,"updatedAt":now()}));
+                Ok(Value::Null)
+            })
+            .unwrap();
+        drop(store);
+        let api = app(dir.path());
+        assert_eq!(
+            request(&api, estimate, Value::Null, 200).await["item"]["budgetAllowsSync"],
+            false
+        );
+        request(
+            &api,
+            post,
+            json!({"documentRefId":"robot","syncLevel":"bom"}),
+            409,
+        )
+        .await;
+        let overview = request(&api, "/api/onshape/overview", Value::Null, 200).await;
+        assert_eq!(overview["snapshots"].as_array().unwrap().len(), 2);
+        assert_eq!(overview["importRuns"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn student_cannot_mutate_cad_or_onshape() {
         let dir = tempfile::tempdir().unwrap();
         let api = routes()
