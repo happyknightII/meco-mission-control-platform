@@ -154,6 +154,21 @@ impl Resource {
         Ok(json!({"item":row}))
     }
 }
+
+pub(crate) fn calendar_change(
+    d: &mut Collections,
+    actor: &Identity,
+    key: &str,
+    method: Method,
+    input: Value,
+) -> Result<Value> {
+    Meeting.change(d, actor, key, method, input)
+}
+
+pub(crate) fn create_risk(d: &mut Collections, actor: &Identity, input: Value) -> Result<Value> {
+    Risk.change(d, actor, "", Method::POST, input)
+}
+
 pub fn routes() -> Router<Arc<Store>> {
     let mut api = Router::new()
         .route(

@@ -135,9 +135,22 @@ GET and POST `/api/milestones/:eventId/pit-assistance` list and sign requests in
 
 ## Work Logs And Meetings
 
-- `POST /api/work-logs`: create a work log. Any internal user may create; the authenticated member is recorded as `createdById` when a matching roster profile exists. For recorded work, a linked member may send a stable `submissionId`. An identical retry returns 200 with `replayed: true` and the current `item`, or `item: null` if it was deleted. Reusing that ID with a different original payload returns 409. The server retains the actor, submission ID, and original payload digest for the lifetime of that workspace snapshot, including after deleting the log. Tutorial workspaces have separate receipts. Bootstrap omits this internal collection.
+- `POST /api/work-logs`: create a work log. Any internal user may create; the authenticated member is recorded as `createdById` when a matching roster profile exists. For recorded work, a linked member may send a stable `submissionId`. An identical retry returns 200 with `replayed: true` and the current `item`, or `item: null` if it was deleted. Reusing that ID with a different original payload returns 409. The server retains the actor, submission ID, and normalized original payload for the lifetime of that workspace snapshot, including after deleting the log. Tutorial workspaces have separate receipts. Bootstrap omits this internal collection.
 - `PATCH /api/work-logs/:workLogId`: update a work log. Requires mentor or admin; leads are excluded.
 - `DELETE /api/work-logs/:workLogId`: delete a work log. Requires mentor or admin; leads are excluded.
+
+**Optional work-log follow-up**
+
+Send one `followUp` object with the original `POST /api/work-logs` request. The recorded log must include a stable `submissionId` (1–200 characters) and at least two characters of trimmed `notes`. The actor needs an active roster link for the task’s season. Assigned students, leads, mentors and admins can request help or QA. Creating a task requires lead, mentor or admin access.
+
+| Example field value | Effect |
+| --- | --- |
+| `{"kind":"qa","mentorId":"mentor-1"}` | Requests review by an active mentor using the notes as the subject. Existing QA rules apply, including a task in progress with no blockers or unmet hard dependencies. A matching pending request can be reused. |
+| `{"kind":"help"}` | Creates a medium, nonblocking help risk linked to this task. Notes supply the detail. The task’s active mentor owns it when available. |
+| `{"kind":"task","title":"Check intake clearance"}` | Creates an unassigned task with the same project, work type, team and engineering targets. The title needs at least three characters. Notes supply the summary. No deadline, manufacturing data, progress or previous assignment is copied. |
+
+The platform runs the existing domain command in the log transaction. Failure leaves the log, hours, audit history and submission ID untouched. A successful response includes `item` and a sibling `followUp` containing the original kind and resulting record ID. The log ID groups new audit entries through `requestId`. The follow-up stays out of the bootstrap log schema. Identical retries return the same reference without repeating the action, even if that record has since closed. Removing or changing the action under an accepted submission ID returns 409. No migration or reset is needed.
+
 - `GET /api/meetings`: list meeting-focused workflow data.
 - `POST /api/meetings`: create a meeting. Requires mentor, lead, or admin. Meeting and milestone timestamps accept ISO local/offset datetimes; create and PATCH validate the complete start/end interval.
 

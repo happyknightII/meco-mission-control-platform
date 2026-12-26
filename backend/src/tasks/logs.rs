@@ -67,12 +67,60 @@ fn event(d: &mut Collections, a: &Identity, op: &str, v: &Value) {
     rows(d, "actions")[0]["memberIds"] = v["participantIds"].clone();
 }
 
+fn follow_up(d: &mut Collections, a: &Identity, log: &Value, action: &Value) -> Result<Value> {
+    let kind = text(action, "kind")?;
+    let target = json!({"kind":"task","id":log["taskId"]});
+    let result = if kind == "qa" {
+        qa::request(
+            d,
+            a,
+            "",
+            json!({
+                "targetRefs":[target],"mentorId":action["mentorId"], "subject":log["notes"]
+            }),
+        )?
+    } else {
+        let task = find(d, "tasks", &log["taskId"])?;
+        let season = &find(d, "projects", &task["projectId"])?["seasonId"];
+        task_requester(d, a, task, season)?;
+        match kind {
+            "help" => {
+                let mentor = find(d, "members", &task["mentorId"])
+                    .ok()
+                    .filter(|member| member["role"] == "mentor" && active(member, season));
+                let input = json!({
+                    "projectId":task["projectId"], "source":target, "relatedTargets":[target],
+                    "title":format!("Help requested: {}",text(task,"title")?), "detail":log["notes"],
+                    "category":"help", "severity":"medium", "ownerMemberId":mentor.map(|m| &m["id"])
+                });
+                crate::planning::create_risk(d, a, input)?
+            }
+            "task" => {
+                // Carry targets forward without copying assignments, production state or deadlines.
+                let input = json!({
+                    "projectId":task["projectId"], "workTypeId":task["workTypeId"],
+                    "subsystemIds":task["subsystemIds"], "mechanismIds":task["mechanismIds"],
+                    "partInstanceIds":task["partInstanceIds"], "workstreamIds":task["workstreamIds"],
+                    "responsibleGroupId":task["responsibleGroupId"], "requestedById":a.member_id,
+                    "ownerId":null, "mentorId":null, "dueDate":null,
+                    "priority":"medium", "status":"not-started", "estimatedHours":0,
+                    "title":action["title"], "summary":log["notes"]
+                });
+                super::create(d, a, input)?
+            }
+            _ => return Err(Bad("Invalid work log follow-up.")),
+        }
+    };
+    Ok(json!({"kind":kind,"id":result["item"]["id"]}))
+}
+
 pub(super) fn add(d: &mut Collections, a: &Identity, _: &str, mut v: Value) -> Result<Value> {
     validate_extra("workLog", &mut v)?;
     fields(
         &mut v,
         &[
             "submissionId",
+            "followUp",
             "date",
             "taskId",
             "hours",
@@ -91,13 +139,21 @@ pub(super) fn add(d: &mut Collections, a: &Identity, _: &str, mut v: Value) -> R
         if log["recordType"] != "recorded" || text(&log, "submissionId")?.len() > 200 {
             return Err(Bad("Invalid submission ID."));
         }
-        if let Some(id) = replay(d, "log", linked(a)?, &key, &log)? {
-            return Ok(
-                json!({"item":find(d,"workLogs",&id).ok(),"replayed":true,"_existing":true}),
-            );
+        if let Some(saved) = replay(d, "log", linked(a)?, &key, &log)? {
+            let id = saved.get("id").unwrap_or(&saved);
+            let mut response =
+                json!({"item":find(d,"workLogs",id).ok(),"replayed":true,"_existing":true});
+            if let Some(action) = saved.get("followUp") {
+                response["followUp"] = action.clone();
+            }
+            return Ok(response);
         }
     }
     let original = log.clone();
+    let follow = log
+        .as_object_mut()
+        .ok_or(ApiError::Internal)?
+        .remove("followUp");
     validate(d, &mut log)?;
     if log["recordType"] == "source-evidence" {
         reviewer(a)?;
@@ -112,13 +168,28 @@ pub(super) fn add(d: &mut Collections, a: &Identity, _: &str, mut v: Value) -> R
     }
     log["id"] = uuid();
     log["createdById"] = json!(a.member_id);
-    if !key.is_null() {
-        receipt(d, "log", linked(a)?, &key, &original, &log["id"]);
-    }
+    let before = d["actions"].len();
     rows(d, "workLogs").push(log.clone());
     update_hours(d, &log["taskId"])?;
     event(d, a, "create", &log);
-    Ok(item(log))
+    let mut response = item(log);
+    let log = &response["item"];
+    let saved = if let Some(action) = follow {
+        let outcome = follow_up(d, a, log, &action)?;
+        let count = d["actions"].len() - before;
+        for row in rows(d, "actions").iter_mut().take(count) {
+            row["requestId"] = log["id"].clone();
+        }
+        let record = json!({"id":log["id"],"followUp":outcome});
+        response["followUp"] = outcome;
+        record
+    } else {
+        log["id"].clone()
+    };
+    if !key.is_null() {
+        receipt(d, "log", linked(a)?, &key, &original, &saved);
+    }
+    Ok(response)
 }
 
 fn editable(d: &Collections, a: &Identity, id: &str) -> Result<Value> {

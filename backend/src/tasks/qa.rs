@@ -46,13 +46,7 @@ pub(super) fn request(d: &mut Collections, a: &Identity, _: &str, mut v: Value) 
         if m["role"] != "mentor" || !active(m, &p["seasonId"]) {
             return Err(Bad("An active mentor is required."));
         }
-        let actor = find(d, "members", &v["requestedById"])?;
-        if !active(actor, &p["seasonId"])
-            || !(matches!(actor["role"].as_str(), Some("lead" | "mentor" | "admin"))
-                || actor["role"] == "student" && assigned(&t, linked(a)?))
-        {
-            return Err(Forbidden("Assigned students or team leaders only."));
-        }
+        task_requester(d, a, &t, &p["seasonId"])?;
         if let Some(existing) = d["qaRequests"]
             .iter()
             .find(|r| pending(r) && targets(r, &t))

@@ -84,6 +84,23 @@ pub(super) fn validate_extra(name: &str, v: &mut Value) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn task_requester(
+    d: &Collections,
+    a: &Identity,
+    task: &Value,
+    season: &Value,
+) -> Result<()> {
+    let id = linked(a)?;
+    let actor = find(d, "members", &json!(id))?;
+    let leader =
+        a.is_mentor() && matches!(actor["role"].as_str(), Some("lead" | "mentor" | "admin"));
+    let student = a.role == "student" && actor["role"] == "student" && assigned(task, id);
+    if !active(actor, season) || !(leader || student) {
+        return Err(Forbidden("Assigned students or team leaders only."));
+    }
+    Ok(())
+}
+
 pub(super) fn approval_member<'a>(d: &Collections, a: &'a Identity) -> Result<&'a str> {
     reviewer(a)?;
     let actor = linked(a)?;

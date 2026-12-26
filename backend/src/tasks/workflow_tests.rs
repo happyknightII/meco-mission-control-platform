@@ -108,6 +108,111 @@ fn replayable_work_logs_remain_scoped_to_member() {
 }
 
 #[test]
+fn log_follow_ups_commit_once_and_keep_their_audit_link() {
+    let s = pending();
+    let student = Identity::test("student", Some(OWNER));
+    s.mutate(|d| {
+        let mut task = find(d, "tasks", &json!(TASK))?.clone();
+        task["status"] = json!("in-progress");
+        task["mentorId"] = json!(MENTOR);
+        replace(d, "tasks", &task)?;
+        Ok(Value::Null)
+    })
+    .unwrap();
+    for (action, table, actor) in [
+        (json!({"kind":"help"}), "risks", &student),
+        (
+            json!({"kind":"task","title":"Inspect the harness"}),
+            "tasks",
+            &mentor_account(),
+        ),
+        (
+            json!({"kind":"qa","mentorId":MENTOR}),
+            "qaRequests",
+            &student,
+        ),
+    ] {
+        let mut body = log();
+        body["submissionId"] = json!(table);
+        body["followUp"] = action.clone();
+        let post = |v| s.mutate(|d| logs::add(d, actor, "", v));
+        let first = post(body.clone()).unwrap();
+        assert!(first["item"].get("followUp").is_none());
+        let saved = s.read().unwrap();
+        let again = post(body.clone()).unwrap();
+        assert_eq!(again["followUp"], first["followUp"]);
+        assert_eq!(again["replayed"], true);
+        body["followUp"] = if table == "risks" {
+            json!({"kind":"qa","mentorId":MENTOR})
+        } else {
+            json!({"kind":"help"})
+        };
+        assert!(matches!(post(body), Err(Conflict(_))));
+        assert!(Arc::ptr_eq(&saved, &s.read().unwrap()));
+        let created = find(&saved.data, table, &first["followUp"]["id"]).unwrap();
+        assert_eq!(created["projectId"], PROJECT);
+        assert!(
+            saved.data["actions"]
+                .iter()
+                .any(|entry| entry["requestId"] == first["item"]["id"]
+                    && entry["entityId"] == created["id"])
+        );
+        match table {
+            "risks" => {
+                assert_eq!(created["category"], "help");
+                assert_eq!(created["ownerMemberId"], MENTOR);
+                assert_eq!(created["createdByMemberId"], OWNER);
+                assert_eq!(created["blocksWork"], false);
+                assert_eq!(created["relatedTargets"][0]["id"], TASK);
+            }
+            "tasks" => {
+                assert_eq!(created["title"], action["title"]);
+                assert!(created["ownerId"].is_null());
+                assert_eq!(created["status"], "not-started");
+            }
+            _ => {
+                assert_eq!(created["requestedById"], OWNER);
+                assert_eq!(
+                    find(&saved.data, "tasks", &json!(TASK)).unwrap()["status"],
+                    "waiting-for-qa"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        find(&s.read().unwrap().data, "tasks", &json!(TASK)).unwrap()["actualHours"].as_f64(),
+        Some(3.0)
+    );
+}
+
+#[test]
+fn invalid_or_unauthorized_follow_up_rolls_back_log_hours_and_receipt() {
+    let s = pending();
+    let student = Identity::test("student", Some(OWNER));
+    let before = s.read().unwrap();
+    let mut body = log();
+    let post = |a: &Identity, v| s.mutate(|d| logs::add(d, a, "", v));
+    body["followUp"] = json!({"kind":"qa","mentorId":MENTOR});
+    assert!(matches!(post(&student, body.clone()), Err(Conflict(_))));
+    body["followUp"] = json!({"kind":"task","title":"New task"});
+    assert!(matches!(post(&student, body.clone()), Err(Forbidden(_))));
+    body["followUp"] = json!({"kind":"help","mentorId":MENTOR});
+    assert!(matches!(post(&student, body.clone()), Err(Bad(_))));
+    body["followUp"] = json!({"kind":"help"});
+    assert!(matches!(
+        post(&Identity::test("mentor", None), body.clone()),
+        Err(Forbidden(_))
+    ));
+    body["notes"] = json!("  ");
+    assert!(matches!(post(&student, body.clone()), Err(Bad(_))));
+    body["notes"] = json!("Check harness");
+    body.as_object_mut().unwrap().remove("submissionId");
+    assert!(matches!(post(&student, body), Err(Bad(_))));
+    assert!(Arc::ptr_eq(&before, &s.read().unwrap()));
+    post(&student, log()).unwrap();
+}
+
+#[test]
 fn stale_edits_preserve_unrelated_changes_and_unmet_dependencies_prevent_completion() {
     let s = pending();
     let a = mentor_account();

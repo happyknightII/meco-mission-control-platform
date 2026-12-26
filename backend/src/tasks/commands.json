@@ -106,7 +106,36 @@
   "workLog": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
+    "dependentSchemas": {
+      "followUp": {
+        "required": ["submissionId", "notes"],
+        "properties": {
+          "recordType": {"const": "recorded"},
+          "notes": {"minLength": 2}
+        }
+      }
+    },
     "properties": {
+      "followUp": {
+        "type": "object",
+        "oneOf": [
+          {
+            "properties": {"kind": {"const": "qa"}, "mentorId": {"type": "string", "minLength": 1}},
+            "required": ["kind", "mentorId"],
+            "additionalProperties": false
+          },
+          {
+            "properties": {"kind": {"const": "help"}},
+            "required": ["kind"],
+            "additionalProperties": false
+          },
+          {
+            "properties": {"kind": {"const": "task"}, "title": {"type": "string", "minLength": 3}},
+            "required": ["kind", "title"],
+            "additionalProperties": false
+          }
+        ]
+      },
       "submissionId": {
         "type": "string",
         "minLength": 1,
