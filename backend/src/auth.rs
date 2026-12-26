@@ -191,7 +191,14 @@ impl Auth {
             if !self.config.dev_bypass {
                 return Err(Error::Forbidden("Development login disabled."));
             }
-            user.member_id = None;
+            // Only the reserved development record can back a bypass login.
+            let ws = self.store.read().map_err(|_| Error::Internal)?;
+            user.member_id = ws.data["members"]
+                .iter()
+                .find(|m| {
+                    m["id"] == user.account_id && m["email"] == user.email && m["role"] == user.role
+                })
+                .map(|_| user.account_id.clone());
         } else {
             (user.member_id, user.role) = self.verify_member_access(&user.email)?;
         }

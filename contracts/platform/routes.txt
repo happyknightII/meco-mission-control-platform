@@ -82,6 +82,7 @@ GET /api/part-definitions
 GET /api/part-instances
 GET /api/pit-loans
 GET /api/projects
+GET /api/projects/:projectId/meeting-automation
 GET /api/purchases
 GET /api/qa-reports
 GET /api/qa-requests
@@ -221,3 +222,4 @@ POST /api/work-logs/reconstruct-coverage
 POST /api/workstreams
 PUT /api/milestones/:milestoneId/packing
 PUT /api/outreach/:projectId/activities/:milestoneId
+PUT /api/projects/:projectId/meeting-automation

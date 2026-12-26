@@ -1,6 +1,18 @@
 # Prepare for a build meeting
 
-Use Node 22 in the platform checkout. The Rust service runs independently of these optional tools. No migrations or resets are required.
+Use Node 22 in the platform checkout. Manual workflows still work with scheduling disabled. The API adds a private settings collection when it first opens an older database. No reset is required.
+
+## Set up automatic preparation
+
+1. Run `npm ci --prefix scripts/meeting-sync --ignore-scripts` in the platform checkout. Start the persistent Rust API there with `MC_MEETING_WORKER=1`, Node, GNU timeout and time zone data installed. The process checks enabled projects on startup, after saving and every five minutes. Leave the API running.
+2. In CAD choose a project and open Onshape → Meeting automation → Meeting settings. A mentor or lead on the season roster can enable preparation and choose the team time zone. Use existing project build meetings alone or add a public Google iCal feed. Choose a saved assembly only if automatic BOM reads are wanted. Refresh the panel to check results. Turning off preparation pauses new work and keeps existing records.
+3. Optionally expose drafting with `MC_MEETING_CODEX=1` and an authenticated Codex CLI on PATH. Enable it separately in each project. The default questions work offline. The API rechecks the owner and source records before saving. The team still confirms follow-ups, signs off QA and decides whether hardware matches CAD.
+
+A successful feed check imports up to 45 days of timed builds, capped at 300 selected occurrences including recent history. Between checks the worker caches selected events for up to 30 minutes. A due meeting triggers a fresh check before CAD. A moved occurrence retains its ID. Changes to locally edited schedule fields stop reconciliation. Cancellations remove untouched future meetings only when planning allows deletion. Review conflicts before resuming. Removing the URL keeps existing records separate from native builds. Switching feeds makes the replacement authoritative for linked future meetings.
+
+The first eligible check within 30 minutes of a build can spend up to two Onshape calls. Recent BOM and release attempts suppress another attempt for two hours. Within 15 minutes of the build the worker prepares project priorities and reuses unchanged questions. It groups recorded work notes by local date for 24 hours after the latest meeting with an end time. Two meetings on the same date may share notes. Recaps do not attest attendance. The panel shows the last check, CAD outcome, brief and recap. Planning changes and CAD runs use the existing audit paths.
+
+The settings endpoint is `GET` or `PUT /api/projects/{id}/meeting-automation`. Send the last revision (initially null), enabled, calendarUrl, all, timeZone, documentRefId and codex. Reload on HTTP 409. Google addresses are omitted for readers without edit rights.
 
 ## Connect a calendar
 
@@ -15,7 +27,7 @@ node scripts/meeting-sync/run.mjs --all --days 30 < builds.ics
 
 A mixed calendar must mark timed builds with `[Robot]` in the title. Use `--all` only for a dedicated build calendar. The preview counts refresh times starting at `--from` (ISO timestamp, defaults to now). It assumes successful runs, merges nearby sessions and estimates two cold requests per job for one assembly. UTC or embedded time zones are required. All-day events and cancelled instances are excluded. Range overrides and floating times are unsupported.
 
-## Refresh a robot
+## Standalone robot refresh
 
 1. Start the local platform with a private random `MC_MENTOR_TOKEN` as described in the [README](../README.md). Share that environment variable only with the local worker. Set `MC_PORT` to the loopback API port, default 8080. This developer token mode is unavailable in production.
 2. Connect Onshape on the platform and save the top assembly link in CAD. Use the saved Mission Control reference ID from `GET /api/onshape/document-refs` as `DOCUMENT_REF_ID`. Verify the app owner's remaining allowance and [configure local limits](onshape-integration.md).
@@ -25,11 +37,11 @@ A mixed calendar must mark timed builds with `[Robot]` in the title. Use `--all`
 node scripts/meeting-sync/run.mjs --calendar "$PUBLIC_CALENDAR_URL" --sync "$DOCUMENT_REF_ID"
 ```
 
-For unattended use, run the same command every 10 minutes with a local timer. Supply the variables through the service environment. Use a single timer per reference. Recheck a fresh feed each tick. A static export cannot reflect later cancellations. Do not use a saved export for recurring automation.
+Use a local timer every 10 minutes only when the built-in project worker is off. Supply the variables through the service environment. Use a single timer per reference. Recheck a fresh feed each tick. A static export cannot reflect later cancellations. Do not use a saved export for recurring automation.
 
 The worker queries local run history only when a build is due. A BOM or deep-release attempt within two hours suppresses another automatic attempt, even after a failure. Review failures in CAD. Otherwise the worker checks the local estimate and submits only BOM imports within the quoted cost. A cached result spends zero. The API records imports, usage and snapshots. Capture stdout for skipped decisions. An unavailable feed or platform fails the tick. Manual imports remain available in CAD.
 
-This first pass does not mirror Google events into the workspace, listen for Onshape webhooks, or certify installed hardware. A public feed can be stale. Local budget periods may differ from the app owner's billing period. No timer is installed automatically.
+The standalone CLI leaves the meeting list unchanged. Neither mode listens for webhooks or certifies installed hardware. A public feed can be stale. Local budget periods may differ from the app owner's billing period. No timer is installed automatically.
 
 ## Prepare questions
 
@@ -44,6 +56,6 @@ The team view shows urgent and high risks, help requests, blocked tasks and pend
 
 Home, mobile task ordering and the CLI use the same [selector](../contracts/platform/meetingQueue.js). Home and the CLI show three priorities by default, expanding the list to include every critical risk and blocker. Mobile keeps its task sections, filters and permissions. It prioritizes items with a single task link inside those sections. Home opens the risk or task and keeps the full list accessible. For a task with several same-day logs the last appended recorded note wins. Evidence-only and reconstructed logs never become handoff notes.
 
-Optional `--codex` sends up to three titles and reason codes to the configured model to draft questions. The script excludes work notes and IDs from the prompt. Use approved synthetic content and an isolated working directory. The read-only shell still allows reads. The child environment omits team credentials. Check draft wording against the displayed original records. Failure falls back to the rule-based brief. No questions are posted automatically.
+Optional `--codex` sends up to three titles and reason codes to the configured model to draft questions. The script excludes work notes and IDs from the prompt. Use approved synthetic content and an isolated working directory. Drafting disables the shell tool, web search and subagents. The child environment omits team credentials. Check draft wording against the displayed original records. Failure falls back to the rule-based brief. No questions are posted automatically.
 
 Run `node --test scripts/meeting-sync/*.test.mjs` for the calendar and queue checks.

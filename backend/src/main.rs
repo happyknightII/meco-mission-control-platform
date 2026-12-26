@@ -1,4 +1,5 @@
 mod auth;
+mod automation;
 mod cad;
 mod commands;
 #[cfg(unix)]
@@ -348,6 +349,7 @@ fn server(store: Arc<Store>, auth: Arc<Auth>) -> Router {
         .merge(cad::routes())
         .merge(programs::routes())
         .merge(planning::routes())
+        .merge(automation::routes())
         .merge(tasks::routes())
         .merge(inventory::routes())
         .route("/api/users/me/profile", patch(auth::profile));
@@ -383,6 +385,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .parse::<u16>()?;
     let host = env::var("MC_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    automation::start(store.clone());
     eprintln!("Rust workspace API listening on {}", listener.local_addr()?);
     axum::serve(
         listener,

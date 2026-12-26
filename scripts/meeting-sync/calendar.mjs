@@ -3,13 +3,17 @@ import ICAL from 'ical.js'
 export const lead = 30 * 60_000
 export const cooldown = 120 * 60_000
 
-export async function googleCalendar(address) {
+export function publicCalendar(address) {
   const url = new URL(address)
   if (url.origin !== 'https://calendar.google.com' || url.username || url.password ||
       url.search || url.hash || !/^\/calendar\/ical\/[^/]+\/public\/basic\.ics$/.test(url.pathname)) {
     throw Error('Use a Google public iCal address or supply an exported ICS on stdin.')
   }
-  const response = await fetch(url, { signal: AbortSignal.timeout(15000), redirect: 'error' })
+  return url
+}
+
+export async function googleCalendar(address) {
+  const response = await fetch(publicCalendar(address), { signal: AbortSignal.timeout(15000), redirect: 'error' })
   if (!response.ok) throw Error('Calendar HTTP ' + response.status)
   const chunks = []
   let bytes = 0
@@ -28,7 +32,7 @@ function instant(time) {
   return time.toJSDate().getTime()
 }
 
-export function meetings(ics, start, end, all) {
+export function occurrences(ics, start, end, all) {
   const calendar = new ICAL.Component(ICAL.parse(ics))
   if (calendar.name !== 'vcalendar') throw Error('Expected VCALENDAR.')
   const events = calendar.getAllSubcomponents('vevent').map(c => new ICAL.Event(c, { exceptions: [] }))
@@ -48,18 +52,29 @@ export function meetings(ics, start, end, all) {
     }
   }
 
-  const starts = new Set()
+  const builds = new Map()
   let remaining = 100000
   for (const event of events) {
     const master = masters.get(event.uid)
     if (cancelled(event) || (master && cancelled(master)) || event.startDate?.isDate) continue
     const title = event.summary ?? master?.summary ?? ''
     if (!all && !/\[robot\]/i.test(title)) continue
-    const add = time => {
-      if (time >= start && time < end) starts.add(time)
+    const add = (time, original) => {
+      if (time < start || time >= end) return
+      const duration = event.component.hasProperty('dtend') || event.component.hasProperty('duration')
+        ? event.duration : master?.duration
+      const seconds = duration?.toSeconds() ?? 0
+      const key = JSON.stringify([event.uid, original])
+      if (builds.has(key)) throw Error('Duplicate calendar occurrence.')
+      builds.set(key, {
+        key, title: title.trim().length >= 2 ? title.trim().slice(0, 200) : 'Build meeting',
+        location: (event.location ?? master?.location ?? '').trim().slice(0, 300),
+        startAt: new Date(time).toISOString(),
+        endAt: seconds > 0 ? new Date(time + seconds * 1000).toISOString() : null
+      })
     }
     if (event.recurrenceId) {
-      add(instant(event.startDate))
+      add(instant(event.startDate), instant(event.recurrenceId))
       continue
     }
     const iterator = event.iterator()
@@ -67,11 +82,15 @@ export function meetings(ics, start, end, all) {
       if (--remaining < 0) throw Error('Too many occurrences for a preview.')
       const time = instant(occurrence)
       if (time >= end) break
-      if (!overrides.has(event.uid + '/' + time)) add(time)
+      if (!overrides.has(event.uid + '/' + time)) add(time, event.isRecurring() ? time : null)
     }
   }
 
-  return [...starts].sort((a, b) => a - b)
+  return [...builds.values()].sort((a, b) => a.startAt.localeCompare(b.startAt))
+}
+
+export function meetings(ics, start, end, all) {
+  return [...new Set(occurrences(ics, start, end, all).map(event => Date.parse(event.startAt)))]
 }
 
 export function forecast(starts) {

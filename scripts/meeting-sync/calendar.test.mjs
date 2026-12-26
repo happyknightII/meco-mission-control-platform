@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { forecast, googleCalendar, meetings } from './calendar.mjs'
+import { forecast, googleCalendar, meetings, occurrences } from './calendar.mjs'
 
 const start = Date.parse('2027-01-01T00:00:00Z')
 const end = Date.parse('2027-02-01T00:00:00Z')
@@ -26,4 +26,13 @@ test('Ambiguous times and private or unrelated URLs fail before scheduling', asy
   assert.throws(() => meetings(feed(event('a', 'DTSTART:20270101T170000')), start, end, true), /UTC/)
   await assert.rejects(googleCalendar('https://calendar.google.com/calendar/ical/id/private-token/basic.ics'), /public/)
   await assert.rejects(googleCalendar('https://example.org/calendar/ical/id/public/basic.ics'), /public/)
+})
+
+test('A moved recurring build keeps its original identity for reconciliation', () => {
+  const weekly = event('series', 'SUMMARY:[Robot] Build\nDTSTART:20270101T170000Z\nDTEND:20270101T180000Z\nRRULE:FREQ=WEEKLY;COUNT=2')
+  const moved = event('series', 'RECURRENCE-ID:20270108T170000Z\nDTSTART:20270109T170000Z')
+  const before = occurrences(feed(weekly), start, end, false)
+  const after = occurrences(feed(weekly + moved), start, end, false)
+  assert.equal(after[1].key, before[1].key)
+  assert.equal(after[1].endAt, '2027-01-09T18:00:00.000Z')
 })

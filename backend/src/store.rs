@@ -65,6 +65,7 @@ const PRIVATE: &[&str] = &[
     "onshapeOAuth",
     "onshapeBudget",
     "mediaQuota",
+    "meetingAutomation",
 ];
 pub fn is_private(name: &str) -> bool {
     PRIVATE.contains(&name)
@@ -290,6 +291,14 @@ impl Store {
         if initial.as_ref().is_some_and(|m| !m.is_empty()) {
             return Err(ApiError::bad("Unknown bootstrap collections."));
         }
+        // Add the optional collection in the same transaction as opening an existing workspace.
+        let upgrade =
+            initial.is_none() && table.get("meetingAutomation").map_err(db_error)?.is_none();
+        if upgrade {
+            table
+                .insert("meetingAutomation", &b"[]"[..])
+                .map_err(db_error)?;
+        }
         for &name in PRIVATE {
             let records = if initial.is_some() {
                 Vec::new()
@@ -319,6 +328,8 @@ impl Store {
             documents::append_actions(&tx, &data["actions"], &Rows::default())?;
             positions = documents::save_tasks(&tx, &data["tasks"], &tasks, None, &[])?
                 .ok_or(ApiError::Internal)?;
+        }
+        if initial.is_some() || upgrade {
             tx.commit().map_err(db_error)?;
         } else {
             tx.abort().map_err(db_error)?;

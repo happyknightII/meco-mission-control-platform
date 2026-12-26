@@ -180,6 +180,24 @@ pub(super) async fn dev(
     user.account_id = format!("local-dev-{role}");
     user.role = role.into();
     user.name = format!("Local Dev {role}");
+    // A role switch must never impersonate a roster member or grant access to their assignments.
+    let store = auth.store.clone();
+    let dev = user.clone();
+    crate::blocking(move || {
+        store.mutate(|d| {
+            let seasons = d["seasons"].iter().map(|s| &s["id"]).collect::<Vec<_>>();
+            if !seasons.is_empty() && !d["members"].iter().any(|m| m["id"] == dev.account_id
+                || m["email"].as_str().is_some_and(|v| v.eq_ignore_ascii_case(&dev.email))) {
+                let row = json!({"id":dev.account_id,"email":dev.email,"name":dev.name,"role":dev.role,
+                    "seasonId":seasons[0],"activeSeasonIds":seasons});
+                crate::store::rows(d, "members").push(row.clone());
+                crate::store::audit(d, &dev, "create", "member", &row);
+            }
+            Ok(Value::Null)
+        })
+    })
+    .await
+    .map_err(|_| Error::Internal)?;
     sessions::create_web(auth, user).await
 }
 
