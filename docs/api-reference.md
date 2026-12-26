@@ -146,6 +146,8 @@ Send one `followUp` object with the original `POST /api/work-logs` request. The 
 | Example field value | Effect |
 | --- | --- |
 | `{"kind":"qa","mentorId":"mentor-1"}` | Requests review by an active mentor using the notes as the subject. Existing QA rules apply, including a task in progress with no blockers or unmet hard dependencies. A matching pending request can be reused. |
+| `{"kind":"parts"}` | Creates a nonblocking help risk titled “Parts needed” followed by the task title. The original notes supply the details. No purchase or order is placed. |
+| `{"kind":"qa","mentorId":"mentor-1","parts":true}` | Requests QA and creates the parts risk together. The response includes the QA request ID in `followUp.id` and the risk ID in `followUp.partsRiskId`. |
 | `{"kind":"help"}` | Creates a medium, nonblocking help risk linked to this task. Notes supply the detail. The task’s active mentor owns it when available. |
 | `{"kind":"task","title":"Check intake clearance"}` | Creates an unassigned task with the same project, work type, team and engineering targets. The title needs at least three characters. Notes supply the summary. No deadline, manufacturing data, progress or previous assignment is copied. |
 

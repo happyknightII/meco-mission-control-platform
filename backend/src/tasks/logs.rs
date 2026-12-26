@@ -67,51 +67,62 @@ fn event(d: &mut Collections, a: &Identity, op: &str, v: &Value) {
     rows(d, "actions")[0]["memberIds"] = v["participantIds"].clone();
 }
 
+fn help_risk(d: &mut Collections, a: &Identity, log: &Value, parts: bool) -> Result<Value> {
+    let task = find(d, "tasks", &log["taskId"])?;
+    let season = &find(d, "projects", &task["projectId"])?["seasonId"];
+    task_requester(d, a, task, season)?;
+    let mentor = find(d, "members", &task["mentorId"])
+        .ok()
+        .filter(|member| member["role"] == "mentor" && active(member, season));
+    let target = json!({"kind":"task","id":log["taskId"]});
+    let prefix = if parts {
+        "Parts needed"
+    } else {
+        "Help requested"
+    };
+    let input = json!({
+        "projectId":task["projectId"], "source":target, "relatedTargets":[target],
+        "title":format!("{prefix}: {}",text(task,"title")?), "detail":log["notes"],
+        "category":"help", "severity":"medium", "ownerMemberId":mentor.map(|m| &m["id"])
+    });
+    crate::planning::create_risk(d, a, input)
+}
+
 fn follow_up(d: &mut Collections, a: &Identity, log: &Value, action: &Value) -> Result<Value> {
     let kind = text(action, "kind")?;
-    let target = json!({"kind":"task","id":log["taskId"]});
-    let result = if kind == "qa" {
-        qa::request(
+    let result = match kind {
+        "qa" => qa::request(
             d,
             a,
             "",
             json!({
-                "targetRefs":[target],"mentorId":action["mentorId"], "subject":log["notes"]
+                "targetRefs":[{"kind":"task","id":log["taskId"]}],"mentorId":action["mentorId"], "subject":log["notes"]
             }),
-        )?
-    } else {
-        let task = find(d, "tasks", &log["taskId"])?;
-        let season = &find(d, "projects", &task["projectId"])?["seasonId"];
-        task_requester(d, a, task, season)?;
-        match kind {
-            "help" => {
-                let mentor = find(d, "members", &task["mentorId"])
-                    .ok()
-                    .filter(|member| member["role"] == "mentor" && active(member, season));
-                let input = json!({
-                    "projectId":task["projectId"], "source":target, "relatedTargets":[target],
-                    "title":format!("Help requested: {}",text(task,"title")?), "detail":log["notes"],
-                    "category":"help", "severity":"medium", "ownerMemberId":mentor.map(|m| &m["id"])
-                });
-                crate::planning::create_risk(d, a, input)?
-            }
-            "task" => {
-                // Carry targets forward without copying assignments, production state or deadlines.
-                let input = json!({
-                    "projectId":task["projectId"], "workTypeId":task["workTypeId"],
-                    "subsystemIds":task["subsystemIds"], "mechanismIds":task["mechanismIds"],
-                    "partInstanceIds":task["partInstanceIds"], "workstreamIds":task["workstreamIds"],
-                    "responsibleGroupId":task["responsibleGroupId"], "requestedById":a.member_id,
-                    "ownerId":null, "mentorId":null, "dueDate":null,
-                    "priority":"medium", "status":"not-started", "estimatedHours":0,
-                    "title":action["title"], "summary":log["notes"]
-                });
-                super::create(d, a, input)?
-            }
-            _ => return Err(Bad("Invalid work log follow-up.")),
+        )?,
+        "help" | "parts" => help_risk(d, a, log, kind == "parts")?,
+        "task" => {
+            let task = find(d, "tasks", &log["taskId"])?;
+            let season = &find(d, "projects", &task["projectId"])?["seasonId"];
+            task_requester(d, a, task, season)?;
+            // Carry targets forward without copying assignments, production state or deadlines.
+            let input = json!({
+                "projectId":task["projectId"], "workTypeId":task["workTypeId"],
+                "subsystemIds":task["subsystemIds"], "mechanismIds":task["mechanismIds"],
+                "partInstanceIds":task["partInstanceIds"], "workstreamIds":task["workstreamIds"],
+                "responsibleGroupId":task["responsibleGroupId"], "requestedById":a.member_id,
+                "ownerId":null, "mentorId":null, "dueDate":null,
+                "priority":"medium", "status":"not-started", "estimatedHours":0,
+                "title":action["title"], "summary":log["notes"]
+            });
+            super::create(d, a, input)?
         }
+        _ => return Err(Bad("Invalid work log follow-up.")),
     };
-    Ok(json!({"kind":kind,"id":result["item"]["id"]}))
+    let mut outcome = json!({"kind":kind,"id":result["item"]["id"]});
+    if action["parts"] == true {
+        outcome["partsRiskId"] = help_risk(d, a, log, true)?["item"]["id"].clone();
+    }
+    Ok(outcome)
 }
 
 pub(crate) fn add(d: &mut Collections, a: &Identity, _: &str, mut v: Value) -> Result<Value> {

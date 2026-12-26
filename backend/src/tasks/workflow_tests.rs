@@ -186,6 +186,64 @@ fn log_follow_ups_commit_once_and_keep_their_audit_link() {
 }
 
 #[test]
+fn parts_requests_alone_or_with_qa_replay_as_a_single_submission() {
+    let s = pending();
+    let student = Identity::test("student", Some(OWNER));
+    let post = |v| s.mutate(|d| logs::add(d, &student, "", v));
+    let mut body = log();
+    body["followUp"] = json!({"kind":"qa","mentorId":MENTOR,"parts":true});
+    let before = s.read().unwrap();
+    assert!(matches!(post(body.clone()), Err(Bad(_))));
+    assert!(Arc::ptr_eq(&before, &s.read().unwrap()));
+    s.mutate(|d| {
+        let mut task = find(d, "tasks", &json!(TASK))?.clone();
+        task["status"] = json!("in-progress");
+        replace(d, "tasks", &task)?;
+        Ok(Value::Null)
+    })
+    .unwrap();
+    for combined in [true, false] {
+        if !combined {
+            body["submissionId"] = json!("parts-only");
+            body["followUp"] = json!({"kind":"parts"});
+        }
+        let first = post(body.clone()).unwrap();
+        let saved = s.read().unwrap();
+        let outcome = &first["followUp"];
+        assert_eq!(outcome["kind"], body["followUp"]["kind"]);
+        assert_eq!(post(body.clone()).unwrap()["followUp"], *outcome);
+        let risk_id = if combined {
+            find(&saved.data, "qaRequests", &outcome["id"]).unwrap();
+            let mut changed = body.clone();
+            changed["followUp"].as_object_mut().unwrap().remove("parts");
+            assert!(matches!(post(changed), Err(Conflict(_))));
+            &outcome["partsRiskId"]
+        } else {
+            &outcome["id"]
+        };
+        assert!(Arc::ptr_eq(&saved, &s.read().unwrap()));
+        let risk = find(&saved.data, "risks", risk_id).unwrap();
+        let task = find(&saved.data, "tasks", &json!(TASK)).unwrap();
+        assert_eq!(
+            risk["title"],
+            format!("Parts needed: {}", text(task, "title").unwrap())
+        );
+        assert_eq!(risk["detail"], body["notes"]);
+        assert_eq!(risk["category"], "help");
+        assert_eq!(risk["blocksWork"], false);
+        assert_eq!(risk["ownerMemberId"], MENTOR);
+        for id in [risk_id, &outcome["id"]] {
+            assert!(
+                saved.data["actions"]
+                    .iter()
+                    .any(|entry| entry["requestId"] == first["item"]["id"]
+                        && entry["entityId"] == *id)
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_or_unauthorized_follow_up_rolls_back_log_hours_and_receipt() {
     let s = pending();
     let student = Identity::test("student", Some(OWNER));
@@ -196,6 +254,10 @@ fn invalid_or_unauthorized_follow_up_rolls_back_log_hours_and_receipt() {
     assert!(matches!(post(&student, body.clone()), Err(Bad(_))));
     body["followUp"] = json!({"kind":"task","title":"New task"});
     assert!(matches!(post(&student, body.clone()), Err(Forbidden(_))));
+    body["followUp"] = json!({"kind":"qa","mentorId":MENTOR,"parts":false});
+    assert!(matches!(post(&student, body.clone()), Err(Bad(_))));
+    body["followUp"] = json!({"kind":"parts","mentorId":MENTOR});
+    assert!(matches!(post(&student, body.clone()), Err(Bad(_))));
     body["followUp"] = json!({"kind":"help","mentorId":MENTOR});
     assert!(matches!(post(&student, body.clone()), Err(Bad(_))));
     body["followUp"] = json!({"kind":"help"});

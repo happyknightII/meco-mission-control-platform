@@ -120,12 +120,12 @@
         "type": "object",
         "oneOf": [
           {
-            "properties": {"kind": {"const": "qa"}, "mentorId": {"type": "string", "minLength": 1}},
+            "properties": {"kind": {"const": "qa"}, "mentorId": {"type": "string", "minLength": 1}, "parts": {"const": true}},
             "required": ["kind", "mentorId"],
             "additionalProperties": false
           },
           {
-            "properties": {"kind": {"const": "help"}},
+            "properties": {"kind": {"enum": ["help", "parts"]}},
             "required": ["kind"],
             "additionalProperties": false
           },
