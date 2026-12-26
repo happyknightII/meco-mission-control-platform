@@ -148,8 +148,12 @@ fn plan(
     let cached = if matches!(level, "bom" | "shallow") {
         let now = Utc::now().timestamp();
         snapshots.find(|s| {
-            (level == "shallow" || s["bom"] == true)
-                && (immutable || s["expires"].as_i64().unwrap_or_default() > now)
+            if level == "shallow" {
+                s["metadata"] == true
+                    && (immutable || s["metadataExpires"].as_i64().unwrap_or_default() > now)
+            } else {
+                s["bom"] == true && (immutable || s["expires"].as_i64().unwrap_or_default() > now)
+            }
         })
     } else {
         None
@@ -170,7 +174,7 @@ fn plan(
     let bom = cache == "miss" && level != "shallow";
     let calls = u64::from(metadata) + u64::from(bom);
     let usage = budget(d);
-    let allowed = fits(&usage, calls);
+    let blocked = blocked_by(&usage, calls);
     if let Some(input) = submission {
         let max_calls = input
             .get("maxCalls")
@@ -179,8 +183,8 @@ fn plan(
                     .ok_or(ApiError::bad("maxCalls must be a nonnegative integer."))
             })
             .transpose()?;
-        if !allowed {
-            return Err(ApiError::Conflict("Onshape call budget exceeded."));
+        if let Some((_, message)) = blocked {
+            return Err(ApiError::Conflict(message));
         }
         if max_calls.is_some_and(|limit| calls > limit) {
             return Err(ApiError::Conflict(
@@ -188,8 +192,8 @@ fn plan(
             ));
         }
     }
-    if !allowed {
-        warnings.push("local_call_budget_exceeded");
+    if let Some((reason, _)) = blocked {
+        warnings.push(reason);
     }
     Ok(ImportPlan {
         cached_id: cached.map(|s| s["id"].clone()),
@@ -197,12 +201,27 @@ fn plan(
         metadata,
         bom,
         estimate: json!({"documentRefId":reference["id"],"syncLevel":level,"callsEstimated":calls,"allowCached":level!="deep_release","requireFresh":level=="deep_release","immutableReference":immutable,
-        "referenceType":reference["referenceType"],"cacheStatus":cache,"perSyncSoftBudget":usage["perSyncSoftBudget"],"budgetAllowsSync":allowed,"warnings":warnings}),
+        "referenceType":reference["referenceType"],"cacheStatus":cache,"perSyncSoftBudget":usage["perSyncSoftBudget"],"budgetAllowsSync":blocked.is_none(),"warnings":warnings, "retryAfterUntil":usage["retryAfterUntil"]}),
     })
 }
 
-fn fits(usage: &Value, calls: u64) -> bool {
-    [
+fn blocked_by(usage: &Value, calls: u64) -> Option<(&'static str, &'static str)> {
+    if calls == 0 {
+        return None;
+    }
+    if usage["providerBlockedAt"].is_string() {
+        return Some((
+            "provider_quota_exhausted",
+            "Onshape annual quota exhausted.",
+        ));
+    }
+    if usage["retryAfterUntil"].is_string() {
+        return Some((
+            "provider_rate_limited",
+            "Onshape rate limit reached. Retry after the reported cooldown.",
+        ));
+    }
+    let fits = [
         ("callsUsedToday", "dailySoftBudget"),
         ("callsUsedThisYear", "annualCallBudget"),
     ]
@@ -213,14 +232,18 @@ fn fits(usage: &Value, calls: u64) -> bool {
                 .as_u64()
                 .unwrap_or(0)
                 .saturating_sub(usage[used].as_u64().unwrap_or(0))
-    })
+    });
+    (!fits).then_some((
+        "local_call_budget_exceeded",
+        "Onshape call budget exceeded.",
+    ))
 }
 
 // Commit before sending, so a disconnect or restart cannot silently reuse quota.
 fn charge_attempt(d: &mut Collections) -> Result<Value> {
     let mut usage = budget(d);
-    if !fits(&usage, 1) {
-        return Err(ApiError::Conflict("Onshape call budget exceeded."));
+    if let Some((_, message)) = blocked_by(&usage, 1) {
+        return Err(ApiError::Conflict(message));
     }
     for key in ["callsUsedToday", "callsUsedThisMonth", "callsUsedThisYear"] {
         usage[key] = json!(usage[key].as_u64().unwrap_or(0) + 1);
@@ -239,7 +262,21 @@ fn budget(d: &Collections) -> Value {
         "callsUsedToday":0,"callsUsedThisMonth":0,"callsUsedThisYear":0,"warningThresholdPercent":70,"hardStopThresholdPercent":90,"lastRateLimitRemaining":null,"lastResetAt":null,"createdAt":now(),"updatedAt":now()}));
     value["annualCallBudget"] = json!(configured_cap("ONSHAPE_ANNUAL_CALL_BUDGET", 2000));
     value["dailySoftBudget"] = json!(configured_cap("ONSHAPE_DAILY_CALL_BUDGET", 100));
-    let date = now();
+    let stamp = Utc::now();
+    let date = stamp.to_rfc3339();
+    if let Ok(until) = chrono::DateTime::parse_from_rfc3339(text(&value["retryAfterUntil"]))
+        && until <= stamp
+    {
+        value["retryAfterUntil"] = Value::Null;
+    }
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(text(&value["providerBlockedAt"]))
+        && let Some(resumed) = setting("ONSHAPE_QUOTA_RESUMED_AT")
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok())
+        && at < resumed
+        && resumed <= stamp
+    {
+        value["providerBlockedAt"] = Value::Null;
+    }
     for (field, prefix) in [
         ("callsUsedToday", 10),
         ("callsUsedThisMonth", 7),
@@ -250,6 +287,31 @@ fn budget(d: &Collections) -> Value {
         }
     }
     value
+}
+
+fn record_stop(d: &mut Collections, status: u16, retry_after: Option<&str>) {
+    let mut usage = budget(d);
+    if status == 402 {
+        usage["providerBlockedAt"] = json!(now());
+    } else {
+        let stamp = Utc::now();
+        let until = retry_after
+            .and_then(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .and_then(chrono::TimeDelta::try_seconds)
+                    .and_then(|delta| stamp.checked_add_signed(delta))
+                    .or_else(|| {
+                        chrono::DateTime::parse_from_rfc2822(s)
+                            .ok()
+                            .map(|dt| dt.to_utc())
+                    })
+            })
+            .filter(|dt| *dt > stamp)
+            .unwrap_or(stamp + chrono::TimeDelta::minutes(1));
+        usage["retryAfterUntil"] = json!(until.to_rfc3339());
+    }
+    *rows(d, "onshapeBudget") = vec![usage].into();
 }
 
 async fn read(
@@ -267,7 +329,12 @@ async fn read(
         let runs=&d["onshapeRuns"];
         let snapshots=&d["onshapeSnapshots"];
         let applies=|r:&Value|q.get("documentRefId").is_none_or(|s|r["onshapeDocumentRefId"]==*s);
-        let latest=snapshots.iter().find(|s|applies(&s["item"])&&q.get("snapshotId").is_none_or(|v|s["id"]==*v));
+        let selected=snapshots.iter().find(|s|applies(&s["item"])&&q.get("snapshotId").is_none_or(|v|s["id"]==*v));
+        // A metadata check must not hide the assembly in the default tree.
+        let latest=selected.and_then(|first| {
+            if q.contains_key("snapshotId") || first["bom"] == true { return Some(first); }
+            snapshots.iter().find(|s|s["bom"] == true && s["item"]["onshapeDocumentRefId"] == first["item"]["onshapeDocumentRefId"]).or(Some(first))
+        });
         let part=|k:&str|latest.map(|s|array(&s[k])).unwrap_or_default();
         let field=|k:&str|runs.iter().map(|r|&r[k]).filter(|r|applies(r)&&q.get("status").is_none_or(|v|r["status"]==*v)).collect::<Vec<_>>();
         let listed=snapshots.iter().map(|s|&s["item"]).filter(|s|applies(s)).collect::<Vec<_>>();
@@ -276,7 +343,7 @@ async fn read(
             "overview"=>{
                 let health=oauth::health(d,&user);
                 json!({"connection":{"authMode":"oauth","baseUrl":oauth::base(),"configured":health["connected"]==true||health["clientConfigured"]==true,"credentialReference":setting("ONSHAPE_CREDENTIAL_REFERENCE"),"oauth":health,"lastError":null},
-                "documentRefs":docs,"importRuns":field("item"),"syncJobs":field("job"),"snapshots":listed,"latestSnapshot":listed.first(),
+                "documentRefs":docs,"importRuns":field("item"),"syncJobs":field("job"),"snapshots":listed,"latestSnapshot":latest.map(|s| &s["item"]),
                 "assemblyNodes":part("nodes"),"partDefinitions":part("parts"),"partInstances":part("instances"),"warnings":warnings(),"budget":budget(d)})
             }
             "budget"=>json!({"item":budget(d)}),
@@ -419,6 +486,34 @@ fn normalize_root(mut root: Value) -> Result<Value> {
 }
 
 impl Graph {
+    // IDs and timestamps are local. Hash content and source relationships independently of row order.
+    fn fingerprint(&self) -> Result<String> {
+        let sources: HashMap<_, _> = self
+            .nodes
+            .iter()
+            .chain(&self.parts)
+            .map(|row| (text(&row["id"]), (&row["instancePath"], &row["sourceId"])))
+            .collect();
+        let mut hashes = Vec::new();
+        for row in self.nodes.iter().chain(&self.parts).chain(&self.instances) {
+            let mut normalized = row.clone();
+            let fields = normalized.as_object_mut().ok_or(ApiError::Internal)?;
+            fields.remove("id");
+            fields.remove("createdAt");
+            for key in ["parentAssemblyNodeId", "cadPartDefinitionId"] {
+                if let Some(link) = row[key].as_str() {
+                    fields.insert(
+                        key.to_owned(),
+                        json!(sources.get(link).ok_or(ApiError::Internal)?),
+                    );
+                }
+            }
+            hashes.push(sha(&serde_json::to_vec(&normalized)?));
+        }
+        hashes.sort_unstable();
+        Ok(sha(hashes.concat().as_bytes()))
+    }
+
     fn add(
         &mut self,
         ref_id: &Value,
@@ -516,7 +611,25 @@ impl Graph {
     }
 }
 
-async fn import(
+fn refresh_unchanged(
+    d: &mut Collections,
+    reference: &Value,
+    fingerprint: &str,
+    checked_at: &str,
+) -> Option<Value> {
+    let index = d["onshapeSnapshots"]
+        .iter()
+        .position(|s| s["item"]["onshapeDocumentRefId"] == reference["id"] && s["bom"] == true)?;
+    if d["onshapeSnapshots"][index]["fingerprint"] != fingerprint {
+        return None;
+    }
+    let matched = &mut rows(d, "onshapeSnapshots")[index];
+    matched["expires"] = json!(Utc::now().timestamp() + 300);
+    matched["item"]["checkedAt"] = json!(checked_at);
+    Some(matched["id"].clone())
+}
+
+pub(crate) async fn import(
     State(store): State<Arc<Store>>,
     Extension(user): Extension<Identity>,
     Json(input): Json<Value>,
@@ -576,9 +689,15 @@ async fn import(
             blocking(move || ledger.mutate(charge_attempt)).await?;
             let response = request.send().await;
             let status = response.as_ref().ok().map(|r| r.status().as_u16());
+            let retry_after = response
+                .as_ref()
+                .ok()
+                .and_then(|r| r.headers().get(header::RETRY_AFTER))
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_owned);
             let result = oauth::decode(response).await;
             logs.push(json!({"id":id(),"importRunId":run,"endpoint":endpoint,"method":"GET","usedCache":false,"requestStartedAt":before,"requestCompletedAt":now(),
-                "statusCode":status,"responseHeadersJson":{}}));
+                "statusCode":status,"responseHeadersJson":{"retry-after":retry_after}}));
             let Ok(data) = result else {
                 failure = Some(match status {
                     Some(402) => "Onshape annual quota exhausted.",
@@ -619,42 +738,172 @@ async fn import(
     } else {
         StatusCode::CREATED
     };
-    let result=blocking(move||store.mutate(|d|{
-        let finished=now();
-        let calls=logs.len();
-        let mut snapshot=prior;
-        if !hit&&level!="link_only"&&failure.is_none(){
-            let uid=id();
-            let mut item=json!({"id":uid,"onshapeDocumentRefId":reference["id"],"importRunId":run,"label":label,
-                "source":if level=="deep_release"{"manufacturing_release"}else{"manual_snapshot"},"createdBy":user.account_id,"createdAt":finished,"notes":null,
-                "previousSnapshotId":d["onshapeSnapshots"].iter().find(|s|s["item"]["onshapeDocumentRefId"]==reference["id"]).map(|s|&s["id"])});
-            for key in ["documentId","workspaceId","versionId","microversionId","elementId","projectId","seasonId","subsystemId","mechanismId"]{item[key]=reference[key].clone()}
-            for row in graph.nodes.iter_mut().chain(&mut graph.parts).chain(&mut graph.instances){row["snapshotId"]=json!(uid)}
-            rows(d,"onshapeSnapshots").insert(0,json!({"id":uid,"item":item,"bom":level!="shallow","expires":Utc::now().timestamp()+300,"nodes":graph.nodes,"parts":graph.parts,"instances":graph.instances}));
-            snapshot=Some(json!(uid));
-        }
-        let saved=snapshot.as_ref().and_then(|uid|d["onshapeSnapshots"].iter().find(|s|s["id"]==*uid));
-        let count=|key:&str|saved.map_or(0,|s|array(&s[key]).len());
-        let status=if failure.is_some(){"failed"}else{"completed"};
-        let actor=user.member_id.as_ref().unwrap_or(&user.account_id);
-        let job=id();
-        let mut warnings:Vec<_>=array(&estimate["warnings"]).iter().map(|w|json!({"id":id(),"code":w,"title":"Onshape reference","message":text(w).replace('_'," "),"severity":"warning","importRunId":run,"snapshotId":snapshot,"createdAt":finished})).collect();
-        if let Some(message)=failure{warnings.push(json!({"id":id(),"severity":"error","code":"sync_failed","message":message,"title":"Import failed","importRunId":run,"createdAt":finished}))}
-        let result=json!({"importRunId":run,"syncJobId":job,"snapshotId":snapshot,"status":status,"callsUsed":calls,"assemblyNodeCount":count("nodes"),"partDefinitionCount":count("parts"),"partInstanceCount":count("instances"),"warningCount":warnings.len(),"stoppedReason":failure,"syncLevel":level,"linkOnly":level=="link_only"});
-        let item=json!({"id":run,"onshapeDocumentRefId":reference["id"],"status":status,"syncLevel":level,"requestedBy":actor,"callsUsed":calls,
-            "callsEstimated":estimate["callsEstimated"],"startedAt":started,"createdAt":started,"completedAt":finished,"errorMessage":failure,"stoppedReason":failure,"rawSummaryJson":result});
-        let job_record=json!({"id":job,"importRunId":run,"onshapeDocumentRefId":reference["id"],"actor":actor,"sourceReferenceJson":reference,"status":status,
-            "startedAt":started,"createdAt":started,"completedAt":finished,"errorMessage":failure,"summaryJson":result});
-        audit(d,&user,"create","cad_import",&item);
-        rows(d,"onshapeRuns").insert(0,json!({"id":run,"item":item,"job":job_record,"logs":logs,"warnings":warnings}));
-        Ok(result)
-    })).await?;
+    let result = blocking(move || {
+        let fingerprint = (bom && failure.is_none()).then(|| graph.fingerprint()).transpose()?;
+        store.mutate(|d| {
+            let finished = now();
+            let calls = logs.len();
+            if let Some(last) = logs.last()
+                && let Some(status @ (402 | 429)) = last["statusCode"].as_u64() {
+                record_stop(d, status as u16, last["responseHeadersJson"]["retry-after"].as_str());
+            }
+            let mut snapshot = prior;
+            if level == "bom" && let Some(digest) = fingerprint.as_deref() {
+                snapshot = refresh_unchanged(d,&reference,digest,&finished);
+            }
+            let unchanged = !hit && snapshot.is_some();
+            if snapshot.is_none() && level != "link_only" && failure.is_none() {
+                let uid = id();
+                let previous = d["onshapeSnapshots"].iter()
+                    .find(|s|s["item"]["onshapeDocumentRefId"] == reference["id"] && s["bom"] == bom);
+                let mut item = json!({
+                    "id":uid, "onshapeDocumentRefId":reference["id"], "importRunId":run, "label":label,
+                    "hasBom":bom, "checkedAt":finished, "createdBy":user.account_id, "createdAt":finished,
+                    "source":if level=="deep_release" {"manufacturing_release"} else {"manual_snapshot"},
+                    "notes":null, "previousSnapshotId":previous.map(|s|&s["id"])
+                });
+                for key in ["documentId","workspaceId","versionId","microversionId","elementId","projectId","seasonId","subsystemId","mechanismId"] {
+                    item[key]=reference[key].clone()
+                }
+                for row in graph.nodes.iter_mut().chain(&mut graph.parts).chain(&mut graph.instances) {
+                    row["snapshotId"] = json!(uid)
+                }
+                let expires = Utc::now().timestamp()+300;
+                rows(d,"onshapeSnapshots").insert(0,json!({
+                    "id":uid, "item":item, "bom":bom, "fingerprint":fingerprint, "metadata":metadata,
+                    "metadataExpires":metadata.then_some(expires), "expires":expires,
+                    "nodes":graph.nodes, "parts":graph.parts, "instances":graph.instances
+                }));
+                snapshot = Some(json!(uid));
+            }
+            let saved=snapshot.as_ref().and_then(|uid|d["onshapeSnapshots"].iter().find(|s|s["id"]==*uid));
+            let count=|key:&str|saved.map_or(0,|s|array(&s[key]).len());
+            let status=if failure.is_some() {"failed"} else {"completed"};
+            let actor=user.member_id.as_ref().unwrap_or(&user.account_id);
+            let job=id();
+            let mut warnings:Vec<_>=array(&estimate["warnings"]).iter().map(|w|json!({
+                "id":id(), "code":w,"title":"Onshape reference", "message":text(w).replace('_'," "),
+                "severity":"warning","importRunId":run,"snapshotId":snapshot,"createdAt":finished
+            })).collect();
+            if let Some(message)=failure {
+                warnings.push(json!({
+                    "id":id(),"severity":"error","code":"sync_failed","message":message,
+                    "title":"Import failed","importRunId":run,"createdAt":finished
+                }))
+            }
+            let result=json!({
+                "importRunId":run,"syncJobId":job,"snapshotId":snapshot,"status":status,"callsUsed":calls,
+                "assemblyNodeCount":count("nodes"),"partDefinitionCount":count("parts"),"partInstanceCount":count("instances"),
+                "warningCount":warnings.len(),"unchanged":unchanged,"checkedAt":saved.map(|s|&s["item"]["checkedAt"]),
+                "stoppedReason":failure,"syncLevel":level,"linkOnly":level=="link_only"
+            });
+            let item=json!({
+                "id":run,"onshapeDocumentRefId":reference["id"],"status":status,"syncLevel":level,
+                "requestedBy":actor,"callsUsed":calls,"callsEstimated":estimate["callsEstimated"],
+                "startedAt":started,"createdAt":started,"completedAt":finished,
+                "errorMessage":failure,"stoppedReason":failure,"rawSummaryJson":result
+            });
+            let job_record=json!({
+                "id":job,"importRunId":run,"onshapeDocumentRefId":reference["id"],"actor":actor,
+                "sourceReferenceJson":reference,"status":status,"startedAt":started,"createdAt":started,
+                "completedAt":finished,"errorMessage":failure,"summaryJson":result
+            });
+            audit(d,&user,"create","cad_import",&item);
+            rows(d,"onshapeRuns").insert(0,json!({"id":run,"item":item,"job":job_record,"logs":logs,"warnings":warnings}));
+            Ok(result)
+        })
+    }).await?;
     Ok((code, Json(json!({"result":result}))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_blocks_survive_restart_but_allow_cached_and_link_only_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let reference = json!({"id":"robot", "elementId":"top", "referenceType":"workspace"});
+        let store = Store::open(&path, None).unwrap();
+        store.mutate(|d| {
+            rows(d,"onshapeSnapshots").push(json!({"id":"saved","item":{"onshapeDocumentRefId":"robot"},"expires":Utc::now().timestamp()+300,"bom":true}));
+            record_stop(d,429,Some("120"));
+            Ok(Value::Null)
+        }).unwrap();
+        drop(store);
+        let store = Store::open(&path, None).unwrap();
+        let ws = store.read().unwrap();
+        let usage = budget(&ws.data);
+        let until = chrono::DateTime::parse_from_rfc3339(text(&usage["retryAfterUntil"])).unwrap();
+        assert!(until > Utc::now() + chrono::TimeDelta::seconds(90));
+        let estimate = plan(&ws.data, &reference, "shallow", None)
+            .unwrap()
+            .estimate;
+        assert_eq!(estimate["budgetAllowsSync"], false);
+        assert!(array(&estimate["warnings"]).contains(&json!("provider_rate_limited")));
+        assert!(store.mutate(charge_attempt).is_err());
+        drop(ws);
+        store
+            .mutate(|d| {
+                rows(d, "onshapeBudget")[0]["retryAfterUntil"] = json!("2020-01-01T00:00:00Z");
+                assert!(budget(d)["retryAfterUntil"].is_null());
+                record_stop(d, 402, None);
+                Ok(Value::Null)
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, None).unwrap();
+        let ws = store.read().unwrap();
+        let estimate = plan(&ws.data, &reference, "deep_release", None)
+            .unwrap()
+            .estimate;
+        assert!(array(&estimate["warnings"]).contains(&json!("provider_quota_exhausted")));
+        assert!(plan(&ws.data, &reference, "deep_release", Some(&json!({}))).is_err());
+        for level in ["bom", "link_only"] {
+            let allowed = plan(&ws.data, &reference, level, Some(&json!({"maxCalls":0}))).unwrap();
+            assert_eq!(allowed.estimate["budgetAllowsSync"], true);
+        }
+    }
+
+    #[test]
+    fn same_bom_renews_only_assembly_freshness_and_changed_quantity_requires_a_snapshot() {
+        let reference = json!({"id":"robot","elementId":"top","referenceType":"workspace"});
+        let digest = |amount, reverse| {
+            let mut items = vec![
+                json!({"id":"a","partId":"plate","quantity":amount}),
+                json!({"id":"b","partId":"guard"}),
+            ];
+            if reverse {
+                items.reverse();
+            }
+            let mut graph = Graph::default();
+            graph
+                .add(
+                    &reference,
+                    &json!({"id":"root","instances":items}),
+                    None,
+                    "",
+                    0,
+                )
+                .unwrap();
+            graph.fingerprint().unwrap()
+        };
+        let store = Store::tutorial().unwrap();
+        store.mutate(|d| {
+            rows(d,"onshapeSnapshots").push(json!({"id":"saved","item":{"onshapeDocumentRefId":"robot","createdAt":"original"},
+                "fingerprint":digest(1,false),"expires":0,"bom":true,"metadata":true,"metadataExpires":0}));
+            assert!(refresh_unchanged(d,&reference,&digest(2,false),"changed").is_none());
+            assert_eq!(plan(d,&reference,"bom",None)?.estimate["callsEstimated"],1);
+            assert_eq!(refresh_unchanged(d,&reference,&digest(1,true),"rechecked"),Some(json!("saved")));
+            assert_eq!(plan(d,&reference,"bom",None)?.estimate["callsEstimated"],0);
+            assert_eq!(plan(d,&reference,"shallow",None)?.estimate["callsEstimated"],1);
+            assert_eq!(d["onshapeSnapshots"].len(),1);
+            assert_eq!(d["onshapeSnapshots"][0]["item"]["checkedAt"],"rechecked");
+            assert_eq!(d["onshapeSnapshots"][0]["item"]["createdAt"],"original");
+            Ok(Value::Null)
+        }).unwrap();
+    }
+
     #[test]
     fn native_bom_retains_parent_columns_and_revision() {
         let root=normalize_root(json!({"instances":[

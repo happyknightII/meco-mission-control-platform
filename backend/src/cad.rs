@@ -1,5 +1,5 @@
 mod media;
-mod onshape;
+pub(crate) mod onshape;
 mod review;
 mod step;
 

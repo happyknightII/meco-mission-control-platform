@@ -34,6 +34,12 @@ BOM and release imports require an element ID. A release snapshot does not chang
 
 Choose the caps against the application owner’s remaining [Onshape quota](https://onshape-public.github.io/docs/auth/limits/), including other applications and the actual provider reset date. A zero or invalid integer cap prevents network imports. The API reserves each data request in redb before dispatch, including failed attempts. Local counts exclude OAuth exchanges and other applications. A failed import never replaces a successful snapshot. The run history distinguishes provider quota errors (402) and rate limits (429).
 
+A provider 402 stops network imports across the workspace, including after a restart. Check the app owner’s allowance in Onshape. Only after verifying that calls are available again, set `ONSHAPE_QUOTA_RESUMED_AT` to the time of verification (RFC 3339, later than the budget’s `providerBlockedAt`) and restart the API. This does not reset local usage counts. Remove the setting after the next network import.
+
+A provider 429 pauses network imports until `retryAfterUntil`. The API honors [Retry-After](https://onshape-public.github.io/docs/api-adv/errors/) in seconds or as an HTTP date. Missing, invalid or expired values result in a one-minute wait. The estimate sets `budgetAllowsSync` to false and includes `provider_quota_exhausted`, `provider_rate_limited` or `local_call_budget_exceeded` as applicable. Cache hits and link-only jobs remain available during these pauses.
+
+Every successful snapshot reports `hasBom` and `checkedAt`. The BOM refresh compares normalized data with the last assembly snapshot for that reference. If unchanged, the import records `unchanged: true`, refreshes the BOM check time and reuses the snapshot ID and original creation timestamp. A cache hit skips the provider and leaves the check time alone. Metadata and assembly cache lifetimes advance independently. A shallow check cannot hide the assembly in the default tree. Explicit deep releases still create separate records.
+
 For scheduled imports, see the [meeting worker](meeting-automation.md).
 
 ## Inspect results
