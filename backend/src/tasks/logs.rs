@@ -175,7 +175,11 @@ pub(super) fn add(d: &mut Collections, a: &Identity, _: &str, mut v: Value) -> R
     let mut response = item(log);
     let log = &response["item"];
     let saved = if let Some(action) = follow {
-        let outcome = follow_up(d, a, log, &action)?;
+        // Receipt conflicts above signal a committed submission. This rejection rolls back.
+        let outcome = follow_up(d, a, log, &action).map_err(|error| match error {
+            Conflict(message) => Bad(message),
+            other => other,
+        })?;
         let count = d["actions"].len() - before;
         for row in rows(d, "actions").iter_mut().take(count) {
             row["requestId"] = log["id"].clone();

@@ -193,7 +193,7 @@ fn invalid_or_unauthorized_follow_up_rolls_back_log_hours_and_receipt() {
     let mut body = log();
     let post = |a: &Identity, v| s.mutate(|d| logs::add(d, a, "", v));
     body["followUp"] = json!({"kind":"qa","mentorId":MENTOR});
-    assert!(matches!(post(&student, body.clone()), Err(Conflict(_))));
+    assert!(matches!(post(&student, body.clone()), Err(Bad(_))));
     body["followUp"] = json!({"kind":"task","title":"New task"});
     assert!(matches!(post(&student, body.clone()), Err(Forbidden(_))));
     body["followUp"] = json!({"kind":"help","mentorId":MENTOR});
