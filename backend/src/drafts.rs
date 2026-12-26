@@ -18,8 +18,30 @@ fn allowed(actor: &Identity) -> bool {
     !actor.is_public_demo && (actor.member_id.is_some() || actor.is_mentor())
 }
 
+fn client(socket: &str) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .unix_socket(socket.to_owned())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|_| unavailable())
+}
+
+async fn healthy(socket: &str) -> bool {
+    let Ok(client) = client(socket) else {
+        return false;
+    };
+    client
+        .get("http://localhost/health")
+        .timeout(Duration::from_secs(1))
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == reqwest::StatusCode::OK)
+}
+
 async fn available(Extension(actor): Extension<Identity>) -> Json<Value> {
-    Json(json!({"enabled":allowed(&actor) && std::path::Path::new(SOCKET).exists()}))
+    Json(json!({"enabled":allowed(&actor) && healthy(SOCKET).await}))
 }
 
 #[derive(Deserialize)]
@@ -100,14 +122,7 @@ async fn generate(
     let _permit = CAPACITY
         .try_acquire()
         .map_err(|_| ApiError::Conflict("The local model is busy. Retry shortly."))?;
-    let client = reqwest::Client::builder()
-        .unix_socket(SOCKET)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|_| unavailable())?;
-    let mut response = client
+    let mut response = client(SOCKET)?
         .post("http://localhost/v1/chat/completions")
         .json(&prompt(&request))
         .send()
@@ -143,6 +158,28 @@ mod tests {
         )
         .await;
         assert!(matches!(denied, Err(ApiError::Forbidden(_))));
+    }
+
+    #[tokio::test]
+    async fn drafting_requires_a_live_ready_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai");
+        let socket = path.to_str().unwrap();
+        assert!(!healthy(socket).await);
+        for status in [
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::http::StatusCode::OK,
+        ] {
+            let listener = tokio::net::UnixListener::bind(socket).unwrap();
+            let service = Router::new().route("/health", get(move || async move { status }));
+            let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+            assert_eq!(healthy(socket).await, status.is_success());
+            server.abort();
+            let _ = server.await;
+            assert!(path.exists());
+            assert!(!healthy(socket).await);
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
