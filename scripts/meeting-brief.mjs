@@ -1,10 +1,11 @@
+import { buildMeetingQueue } from '../contracts/platform/meetingQueue.js'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
 const { values: options } = parseArgs({ options: {
-  project: { type: 'string' }, stdin: { type: 'boolean' }, codex: { type: 'boolean' }
+  project: { type: 'string' }, member: { type: 'string' }, stdin: { type: 'boolean' }, codex: { type: 'boolean' }
 } })
 
 function check(condition, message) {
@@ -13,48 +14,51 @@ function check(condition, message) {
 
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
 
-function select(snapshot, project) {
-  check(nonempty(project) && snapshot.projects.some(p => p.id === project),
-    'Provide --project with a project ID in this snapshot.')
-  const items = []
-  function add(key, title, reason, status, urgent, question) {
-    check(nonempty(title), 'Missing title for ' + key)
-    items.push({ key, title, reason, status, urgent, question })
-  }
-  for (const [kind, rows] of [['risk', snapshot.risks], ['qa', snapshot.qaRequests]]) {
-    check(Array.isArray(rows), 'Missing collection for ' + kind)
+const prompts = {
+  blocked: 'What would unblock this work?',
+  critical: 'What decision is needed before work continues?',
+  help: 'Who can help with this?',
+  high: 'Who can take the next step?',
+  review: 'What evidence does the reviewer still need?',
+  resume: 'Where should work resume?',
+  start: 'What is the first step?'
+}
+
+function select(snapshot, project, memberId) {
+  check(Array.isArray(snapshot.workLogs), 'Expected a full bootstrap with work logs.')
+  const selected = snapshot.projects.find(p => p.id === project)
+  check(nonempty(project) && selected, 'Provide --project with a project ID in this snapshot.')
+  const member = memberId === undefined ? null : snapshot.members.find(m => m.id === memberId)
+  check(memberId === undefined || (member && nonempty(memberId) &&
+    (member.seasonId === selected.seasonId || member.activeSeasonIds?.includes(selected.seasonId))),
+    'Choose a member in the project season.')
+
+  function records(name, statuses) {
+    check(Array.isArray(snapshot[name]), 'Missing collection ' + name)
     const seen = new Set()
-    for (const row of rows) {
-      check(nonempty(row.projectId), 'Missing project on ' + kind)
-      if (row.projectId !== project) continue
-      check(nonempty(row.id) && !seen.has(row.id), 'Missing or duplicate ID for ' + kind)
+    return snapshot[name].filter(row => {
+      check(nonempty(row.projectId), 'Missing project in ' + name)
+      if (row.projectId !== project) return false
+      check(nonempty(row.id) && !seen.has(row.id), 'Missing or duplicate ID in ' + name)
+      check(statuses.includes(row.status) && nonempty(name === 'qaRequests' ? row.subject : row.title),
+        'Invalid ' + name + ' record')
       seen.add(row.id)
-      const key = kind + ':' + row.id
-      if (kind === 'qa') {
-        if (['complete', 'cancelled'].includes(row.status)) continue
-        check(['requested', 'in-review'].includes(row.status), 'Unknown QA status')
-        add(key, row.subject, 'QA', row.status, false,
-          row.mentorId ? 'What evidence does the reviewer still need?' : 'Who can review this?')
-        continue
-      }
-      if (row.status === 'resolved') continue
-      check(['open', 'blocked', 'in-progress'].includes(row.status) &&
-        typeof row.blocksWork === 'boolean' && nonempty(row.category) &&
-        ['critical', 'high', 'medium', 'low'].includes(row.severity), 'Invalid risk ' + key)
-      const blocked = row.blocksWork || row.status === 'blocked'
-      const critical = row.severity === 'critical'
-      if (!blocked && !critical && row.category !== 'help' && row.severity !== 'high') continue
-      const reason = [row.severity, row.category, blocked && 'blocked'].filter(Boolean).join(' ')
-      add(key, row.title, reason, row.status, blocked || critical,
-        blocked ? 'What would unblock this work?' : 'Who can take the next step?')
-    }
+      return true
+    })
   }
-  return items.sort((a, b) => Number(b.urgent) - Number(a.urgent) || a.key.localeCompare(b.key))
+  const risks = records('risks', ['open', 'blocked', 'in-progress', 'resolved'])
+  check(risks.every(r => typeof r.blocksWork === 'boolean' && nonempty(r.category) &&
+    ['critical', 'high', 'medium', 'low'].includes(r.severity)), 'Invalid risk')
+  const qaRequests = records('qaRequests', ['requested', 'in-review', 'complete', 'cancelled'])
+  const tasks = records('tasks', ['not-started', 'in-progress', 'waiting-for-qa', 'complete', 'unrecorded'])
+  const queue = buildMeetingQueue({ tasks, risks, qaRequests, memberId: member?.id ?? null,
+    mentor: !member || member.role === 'mentor' || member.role === 'admin', workLogs: snapshot.workLogs })
+  return queue.map(item => ({ ...item, key: item.kind + ':' + item.id, question: prompts[item.reason] }))
 }
 
 // The model can only supply optional wording. Source identity and order stay local.
 function draft(focus) {
-  const input = focus.map(({ title, reason, status }) => ({ title: title.slice(0, 160), reason, status }))
+  const input = focus.map(({ title, reason }) => ({ title: title.slice(0, 160), reason }))
   const result = spawnSync('codex', ['exec', '--ignore-user-config', '--ephemeral',
     '--sandbox', 'read-only', '--web-search', 'disabled', '--skip-git-repo-check',
     '--output-schema', fileURLToPath(new URL('./meeting-questions.json', import.meta.url)), '-'], {
@@ -82,7 +86,7 @@ async function main() {
     check(response.ok, 'Demo bootstrap HTTP ' + response.status)
     snapshot = await response.json()
   }
-  const items = select(snapshot, options.project)
+  const items = select(snapshot, options.project, options.member)
   const urgent = items.filter(item => item.urgent).length
   const focus = items.slice(0, Math.max(3, urgent))
   let wording = 'rules'
@@ -95,7 +99,7 @@ async function main() {
       wording = 'rules-after-codex-failure'
     }
   }
-  console.log(JSON.stringify({ project: options.project, generatedAt: new Date().toISOString(),
+  console.log(JSON.stringify({ project: options.project, memberId: options.member ?? null, generatedAt: new Date().toISOString(),
     source: options.stdin ? 'stdin' : 'local-demo', wording, urgent, total: items.length,
     focus, remaining: items.slice(focus.length) }, null, 2))
 }

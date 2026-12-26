@@ -43,3 +43,7 @@ cargo test --locked --manifest-path backend/Cargo.toml bootstrap_contract
 The workspace database also contains private workflow records. See [data and reset instructions](../../README.md#data-and-resets) before changing a local database.
 
 Tasks accept a blank summary on create or edit. The stored field remains a string. This relaxes input validation without changing the bootstrap shape or requiring a reset.
+
+## Meeting priorities
+
+The platform owns `meetingQueue.js` and its TypeScript declarations in this directory. Mirror both files verbatim into the web and mobile repositories under the same path. This is a read-only projection of already scoped bootstrap records. It reuses platform blocker flags and cannot authorize actions. The CLI consumes the JavaScript directly, including on Node builds without native TypeScript support.

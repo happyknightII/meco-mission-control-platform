@@ -33,8 +33,17 @@ This first pass does not mirror Google events into the workspace, listen for Ons
 
 ## Prepare questions
 
-With the default web demo running, run `node scripts/meeting-brief.mjs --project project-robot-2026`. For a saved bootstrap, supply `--stdin` and pipe the JSON instead. The selector covers open help, blocking, high and critical risks and pending QA. It keeps urgent items visible beyond three. Task-only dependencies and personal routing remain outside this pilot.
+Use the complete authorized bootstrap for a team or a member. The default data source is the local demo through port 5173. With an exported bootstrap, the following commands run offline.
 
-Optional `--codex` sends up to three titles, reasons and statuses to the configured model to draft questions. Use approved synthetic content and an isolated working directory. The read-only shell still allows reads. The CLI omits team credentials from its child environment. Check draft wording against the displayed original records. Failure falls back to the rule-based brief. No questions are posted automatically.
+```sh
+node scripts/meeting-brief.mjs --stdin --project project-robot-2026 < backend/tutorial.json
+node scripts/meeting-brief.mjs --stdin --project project-robot-2026 --member demo-member-1 < backend/tutorial.json
+```
 
-Run `node --test scripts/meeting-sync/calendar.test.mjs` for calendar checks.
+The team view shows urgent and high risks, help requests, blocked tasks and pending reviews. A personal brief adds assigned work and limits unrelated reviews. The member must belong to the project season. Member selection filters the supplied data. It grants no access or signing authority. Keep the output private because it includes work notes. Older partial exports containing only risks and QA requests need a fresh bootstrap.
+
+Home, mobile task ordering and the CLI use the same [selector](../contracts/platform/meetingQueue.js). Home and the CLI show three priorities by default, expanding the list to include every critical risk and blocker. Mobile keeps its task sections, filters and permissions. It prioritizes items with a single task link inside those sections. Home opens the risk or task and keeps the full list accessible. For a task with several same-day logs the last appended recorded note wins. Evidence-only and reconstructed logs never become handoff notes.
+
+Optional `--codex` sends up to three titles and reason codes to the configured model to draft questions. The script excludes work notes and IDs from the prompt. Use approved synthetic content and an isolated working directory. The read-only shell still allows reads. The child environment omits team credentials. Check draft wording against the displayed original records. Failure falls back to the rule-based brief. No questions are posted automatically.
+
+Run `node --test scripts/meeting-sync/*.test.mjs` for the calendar and queue checks.
