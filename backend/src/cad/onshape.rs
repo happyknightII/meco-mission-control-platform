@@ -1,6 +1,8 @@
 use super::*;
 use url::Url;
 mod oauth;
+mod webhook;
+pub(crate) use webhook::{pending, scheduled_due, webhook_routes};
 
 pub(super) fn routes() -> Router<Arc<Store>> {
     let mut api = Router::new()
@@ -152,7 +154,10 @@ fn plan(
                 s["metadata"] == true
                     && (immutable || s["metadataExpires"].as_i64().unwrap_or_default() > now)
             } else {
-                s["bom"] == true && (immutable || s["expires"].as_i64().unwrap_or_default() > now)
+                s["bom"] == true
+                    && (immutable
+                        || (!webhook::dirty(reference)
+                            && s["expires"].as_i64().unwrap_or_default() > now))
             }
         })
     } else {
@@ -343,12 +348,12 @@ async fn read(
             "overview"=>{
                 let health=oauth::health(d,&user);
                 json!({"connection":{"authMode":"oauth","baseUrl":oauth::base(),"configured":health["connected"]==true||health["clientConfigured"]==true,"credentialReference":setting("ONSHAPE_CREDENTIAL_REFERENCE"),"oauth":health,"lastError":null},
-                "documentRefs":docs,"importRuns":field("item"),"syncJobs":field("job"),"snapshots":listed,"latestSnapshot":latest.map(|s| &s["item"]),
+                "documentRefs":docs.iter().map(webhook::public_reference).collect::<Vec<_>>(),"importRuns":field("item"),"syncJobs":field("job"),"snapshots":listed,"latestSnapshot":latest.map(|s| &s["item"]),
                 "assemblyNodes":part("nodes"),"partDefinitions":part("parts"),"partInstances":part("instances"),"warnings":warnings(),"budget":budget(d)})
             }
             "budget"=>json!({"item":budget(d)}),
             "oauth/health"=>json!({"item":oauth::health(d,&user)}),
-            "document-refs"=>json!({"items":docs}),
+            "document-refs"=>json!({"items":docs.iter().map(webhook::public_reference).collect::<Vec<_>>()}),
             "import-estimate"=>{
                 let document=find(docs,q.get("documentRefId").ok_or(ApiError::bad("Missing document reference."))?)?;
                 json!({"item":plan(d,document,q.get("syncLevel").map(String::as_str).unwrap_or(""),None)?.estimate})
@@ -776,6 +781,9 @@ pub(crate) async fn import(
                 }));
                 snapshot = Some(json!(uid));
             }
+            if bom && failure.is_none() {
+                webhook::checked(d, &reference, &finished)?;
+            }
             let saved=snapshot.as_ref().and_then(|uid|d["onshapeSnapshots"].iter().find(|s|s["id"]==*uid));
             let count=|key:&str|saved.map_or(0,|s|array(&s[key]).len());
             let status=if failure.is_some() {"failed"} else {"completed"};
@@ -805,7 +813,7 @@ pub(crate) async fn import(
             });
             let job_record=json!({
                 "id":job,"importRunId":run,"onshapeDocumentRefId":reference["id"],"actor":actor,
-                "sourceReferenceJson":reference,"status":status,"startedAt":started,"createdAt":started,
+                "sourceReferenceJson":webhook::public_reference(&reference),"status":status,"startedAt":started,"createdAt":started,
                 "completedAt":finished,"errorMessage":failure,"summaryJson":result
             });
             audit(d,&user,"create","cad_import",&item);

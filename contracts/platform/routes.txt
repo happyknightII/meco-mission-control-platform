@@ -150,6 +150,8 @@ POST /api/cad/step-imports/debug-parse
 POST /api/drafts
 POST /api/event-retrospectives/:projectId
 POST /api/grants/:projectId
+POST /api/integrations/github
+POST /api/integrations/onshape
 POST /api/manufacturing/processes
 POST /api/materials
 POST /api/materials/:materialId/counts

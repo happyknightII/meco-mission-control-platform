@@ -353,8 +353,14 @@ fn server(store: Arc<Store>, auth: Arc<Auth>) -> Router {
         .merge(tasks::routes())
         .merge(inventory::routes())
         .route("/api/users/me/profile", patch(auth::profile));
+    // Provider callbacks authenticate their raw bodies, independently of user sessions.
+    let callbacks = cad::onshape::webhook_routes()
+        .merge(automation::github_routes())
+        .with_state(store.clone())
+        .layer(middleware::from_fn_with_state(auth.clone(), auth::public));
     tutorial::routes(api,store)
         .layer(middleware::from_fn_with_state(auth.clone(),auth::authorize))
+        .merge(callbacks)
         .merge(auth::routes(auth))
         .layer(DefaultBodyLimit::max(2*1024*1024))
         .route("/health",get(||async{Json(json!({"service":"meco-platform","status":"ok","timestamp":chrono::Utc::now().to_rfc3339()}))}))

@@ -343,7 +343,7 @@ pub async fn authorize(State(auth): State<Arc<Auth>>, mut req: Request, next: Ne
     }
 }
 
-async fn public(State(auth): State<Arc<Auth>>, req: Request, next: Next) -> Response {
+pub(crate) async fn public(State(auth): State<Arc<Auth>>, req: Request, next: Next) -> Response {
     if let Err(e) = limit(&auth, &req) {
         return private(e.into_response());
     }

@@ -42,6 +42,18 @@ Every successful snapshot reports `hasBom` and `checkedAt`. The BOM refresh comp
 
 For scheduled imports, see the [meeting worker](meeting-automation.md).
 
+## Refresh changed workspaces before meetings
+
+The optional callback only records a change. It performs zero Onshape requests. Enable it for team-owned documents on an account supporting [Onshape webhook signatures](https://cad.onshape.com/help/Content/Plans/enterprise_settings_webhooks.htm). Keep signing keys on the platform host. Without verified coverage, the worker retains its ordinary pre-meeting checks.
+
+1. Set `ONSHAPE_WEBHOOK_SIGNATURE_PRIMARY` to the company’s primary signature key. During rotation, set `ONSHAPE_WEBHOOK_SIGNATURE_SECONDARY` to the secondary key as well. Either matching signature is sufficient. Restart the API and expose `POST /api/integrations/onshape` over trusted HTTPS. Preserve the exact request body and Onshape timestamp and signature headers. Keep the server clock synchronized.
+2. [Register a webhook](https://onshape-public.github.io/docs/app-dev/webhook/) for `onshape.model.lifecycle.changed`. Cover the whole document so edits in a child element count. Use `options.collapseEvents: false` and `isTransient: false`. Registration and ping notifications with valid signatures receive HTTP 200 before enrollment. Registration is an operator action and can cost an API request.
+3. Add the returned webhook ID to the comma-separated `ONSHAPE_WEBHOOK_IDS` on the host and restart the API. Make a small change to the linked workspace. Confirm `cadPending: true` in `GET /api/onshape/document-refs`. An accepted change marks every linked assembly in that document and workspace, without touching pinned versions or other workspaces.
+
+The receiver checks the signature over the timestamp, a dot and the raw payload. It accepts requests within five minutes of server time, keeps the most recent 128 message fingerprints per reference and records `lastCadChangeAt`. An edit bypasses the short BOM cache. A successful provider BOM check records `lastBomCheckedAt` and clears the pending flag only if no newer notification arrived during that check. Failures, cache hits and shallow metadata lookups leave pending changes intact.
+
+After the first verified change and successful BOM refresh, the meeting worker skips quiet workspaces until a qualifying meeting at least seven days after the last provider check. This occasional check covers missed events. Existing meeting and attempt cooldowns still apply. Manual import remains available. A missing key, unenrolled webhook or signed deregistration returns the reference to ordinary scheduling with `cadPending: null`. Remove inactive IDs from the configuration and deregister subscriptions when retiring the integration.
+
 ## Inspect results
 
 All paths below use GET under `/api/onshape`.
