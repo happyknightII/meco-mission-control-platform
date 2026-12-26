@@ -47,3 +47,7 @@ Tasks accept a blank summary on create or edit. The stored field remains a strin
 ## Meeting priorities
 
 The platform owns `meetingQueue.js` and its TypeScript declarations in this directory. Mirror both files verbatim into the web and mobile repositories under the same path. This is a read-only projection of already scoped bootstrap records. It reuses platform blocker flags and cannot authorize actions. The CLI consumes the JavaScript directly, including on Node builds without native TypeScript support.
+
+## Work note suggestions
+
+Mirror `workNote.js` and `workNote.d.ts` into both clients alongside the meeting queue. The parser recognizes an explicit opening duration, a single matching active task title and follow-up language in English. It operates on the visible tasks supplied by each client. The editor owns user choices, including the final duration, reviewer and action. The platform validates and authorizes the resulting work log as usual.
