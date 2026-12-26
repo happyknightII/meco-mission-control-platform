@@ -114,7 +114,7 @@ fn follow_up(d: &mut Collections, a: &Identity, log: &Value, action: &Value) -> 
     Ok(json!({"kind":kind,"id":result["item"]["id"]}))
 }
 
-pub(super) fn add(d: &mut Collections, a: &Identity, _: &str, mut v: Value) -> Result<Value> {
+pub(crate) fn add(d: &mut Collections, a: &Identity, _: &str, mut v: Value) -> Result<Value> {
     validate_extra("workLog", &mut v)?;
     fields(
         &mut v,

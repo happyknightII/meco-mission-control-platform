@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { privateMeetings } from './private-calendar.mjs'
 import { brief } from '../brief.mjs'
 import { googleCalendar, lead, occurrences } from './calendar.mjs'
 
@@ -16,22 +17,41 @@ export async function prepare(input, now = Date.now(), fetchCalendar = googleCal
   const cached = config.calendarCache
   const reuse = cached && cached.at <= now && now - cached.at < lead &&
     !cached.events.some(due) && !native.some(due)
-  const imported = !calendarUrl ? [] : reuse ? cached.events :
-    occurrences(await fetchCalendar(calendarUrl), now - 2 * day, now + 45 * day, all)
+  const from = now - 2 * day
+  const until = now + 45 * day
+  let imported = []
+  if (reuse) imported = cached.events
+  else if (config.privateCalendar) imported = await privateMeetings(input.google, from, until, all)
+  else if (calendarUrl) imported = occurrences(await fetchCalendar(calendarUrl), from, until, all)
   if (imported.length > 300) throw Error('Calendar too large. Select only build meetings.')
   const meetings = [...native, ...imported].map(m => ({ ...m, start: Date.parse(m.startAt), end: Date.parse(m.endAt) }))
     .filter(m => Number.isFinite(m.start)).sort((a, b) => a.start - b.start)
   const next = meetings.find(m => m.start > now && m.start <= now + lead)
   const last = meetings.filter(m => m.end <= now && m.end > now - day).sort((a, b) => b.end - a.end)[0]
   const result = { imported: imported.filter(m => Date.parse(m.startAt) > now), next: next?.start ?? null }
-  if (calendarUrl && !reuse) result.calendarCache = { at: now, events: imported }
+  if ((calendarUrl || config.privateCalendar) && !reuse) result.calendarCache = { at: now, events: imported }
   if (next && next.start <= now + lead / 2) {
     const current = brief(snapshot, id, undefined, false)
+    const titles = new Map(snapshot.tasks.filter(t => t.status !== 'complete').map(t => [t.id, t.title]))
+    const evidence = snapshot.workLogs.filter(l => l.recordType === 'source-evidence' && titles.has(l.taskId) &&
+      /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(l.sourceReference))
+      .slice(-5).reverse().map(l => ({ taskId: l.taskId, title: titles.get(l.taskId), url: l.sourceReference }))
     const key = revision([next.startAt, next.title, current.focus, codex])
-    if (config.brief?.key !== key) {
-      const { focus, wording } = codex ? brief(snapshot, id, undefined, true) : current
-      result.brief = { key, title: next.title, startAt: next.startAt, at: new Date(now), focus, wording }
-    } else result.brief = config.brief
+    if (config.brief?.key === key) result.brief = { ...config.brief, evidence }
+    else {
+      // Never resend work notes. Limit drafting to one attempt per build even if priorities shift.
+      const attempt = codex && current.focus.length > 0 && config.lastDraftStart !== next.startAt
+      const { focus, wording } = attempt ? brief(snapshot, id, undefined, true) : current
+      if (attempt) result.lastDraftStart = next.startAt
+      if (codex && config.brief?.startAt === next.startAt) {
+        for (const item of focus.slice(0, 3)) {
+          const prior = config.brief.focus.find(p => p.key === item.key && p.title === item.title && p.reason === item.reason)
+          if (prior?.draftQuestion) item.draftQuestion = prior.draftQuestion
+        }
+      }
+      result.brief = { key, title: next.title, startAt: next.startAt, at: new Date(now), focus, evidence,
+        wording: focus.some(item => item.draftQuestion) ? 'codex-drafts' : wording }
+    }
   } else if (config.brief && meetings.some(m => m.startAt === config.brief.startAt && m.start <= now &&
     now < (Number.isFinite(m.end) ? m.end : m.start + 4 * 3600000))) result.brief = config.brief
   else result.brief = null

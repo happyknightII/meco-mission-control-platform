@@ -1,3 +1,5 @@
+mod github;
+pub(crate) use github::github_routes;
 // Project schedules are private. Calendar records still go through the ordinary planning command.
 use crate::{
     ApiError::{Bad, Conflict, Forbidden, Internal},
@@ -34,6 +36,16 @@ pub(crate) fn routes() -> Router<Arc<Store>> {
 fn enabled(key: &str) -> bool {
     std::env::var(key).as_deref() == Ok("1")
 }
+// Calendar credentials belong only to the host and are scoped by project ID.
+fn google(project: &str) -> Option<Value> {
+    let settings: Value = serde_json::from_str(&std::env::var("MC_GOOGLE_CALENDARS").ok()?).ok()?;
+    let entry = settings.get(project)?;
+    ["clientId", "clientSecret", "refreshToken", "calendarId"]
+        .iter()
+        .all(|k| text(entry, k).is_ok())
+        .then(|| entry.clone())
+}
+
 fn current<'a>(d: &'a Collections, project: &str) -> Option<&'a Value> {
     d[TABLE].iter().find(|r| r["id"] == project)
 }
@@ -49,7 +61,12 @@ fn view(d: &Collections, user: &Identity, project: &str) -> Result<Value> {
     let project_row = find(d, "projects", &json!(project))?;
     let edit = can_edit(d, user, project_row);
     let r = current(d, project).unwrap_or(&Value::Null);
+    let pending = find(d, "onshapeDocuments", &r["documentRefId"])
+        .ok()
+        .filter(|doc| doc["projectId"] == project)
+        .and_then(crate::cad::onshape::pending);
     let mut data = json!({"revision":r["revision"],"canEdit":edit,"enabled":r["enabled"]==true,
+        "privateCalendarAvailable":edit && google(project).is_some(),"privateCalendar":r["privateCalendar"]==true,"cadPending":pending,
         "timeZone":field(r,"timeZone"),"calendarUrl":if edit {field(r,"calendarUrl")}else{""},
         "all":r["all"]==true,"documentRefId":r["documentRefId"],"codex":r["codex"]==true,
         "codexAvailable":enabled("MC_MEETING_CODEX"),"lastCheckedAt":r["lastCheckedAt"],
@@ -79,6 +96,7 @@ fn configure(d: &mut Collections, user: &Identity, project: &str, mut v: Value) 
             "revision",
             "timeZone",
             "calendarUrl",
+            "privateCalendar",
             "all",
             "documentRefId",
             "codex",
@@ -109,6 +127,14 @@ fn configure(d: &mut Collections, user: &Identity, project: &str, mut v: Value) 
         return Err(Bad("Choose a valid time zone."));
     }
     let url = field(&v, "calendarUrl");
+    if v.get("privateCalendar").is_some_and(|v| !v.is_boolean()) {
+        return Err(Bad("Invalid calendar choice."));
+    }
+    if v["privateCalendar"] == true
+        && (!url.is_empty() || v["enabled"] == true && google(project).is_none())
+    {
+        return Err(Bad("Choose one configured calendar."));
+    }
     if !url.is_empty() {
         let public = url
             .strip_prefix("https://calendar.google.com/calendar/ical/")
@@ -137,7 +163,7 @@ fn configure(d: &mut Collections, user: &Identity, project: &str, mut v: Value) 
         }
     }
     let mut saved = json!({"id":project,"revision":uuid(),"memberId":user.member_id,
-        "imports":old["imports"],"brief":null,"recap":old["recap"],"cadStatus":null});
+        "imports":old["imports"],"lastDraftStart":old["lastDraftStart"],"brief":null,"recap":old["recap"],"cadStatus":null});
     v.as_object_mut().unwrap().remove("revision");
     merge(&mut saved, v)?;
     if old.is_null() {
@@ -209,7 +235,7 @@ fn scheduled_input(d: &Collections, config: &Value) -> Value {
         })
         .collect::<Vec<_>>();
     let logs=d["workLogs"].iter().filter(|log|ids.contains(field(log,"taskId"))).map(|l|
-        json!({"id":l["id"],"taskId":l["taskId"],"notes":l["notes"],"date":l["date"],"recordType":l["recordType"]})).collect::<Vec<_>>();
+        json!({"id":l["id"],"taskId":l["taskId"],"notes":l["notes"],"date":l["date"],"recordType":l["recordType"],"sourceReference":l["sourceReference"]})).collect::<Vec<_>>();
     json!({"config":config,"native":native,"snapshot":{"projects":[{"id":project}],"tasks":tasks,"workLogs":logs,
         "risks":d["risks"].iter().filter(is_target).collect::<Vec<_>>(),
         "qaRequests":d["qaRequests"].iter().filter(is_target).collect::<Vec<_>>()}})
@@ -293,7 +319,7 @@ fn reconcile(
         if time(&meeting["startAt"]).is_none_or(|t| t <= now_ms) {
             continue;
         }
-        if field(c, "calendarUrl").is_empty() {
+        if field(c, "calendarUrl").is_empty() && c["privateCalendar"] != true {
             links.push((*link).clone());
             continue;
         }
@@ -332,7 +358,12 @@ async fn run(store: Arc<Store>, config: Value) -> Result<()> {
     let job = config.clone();
     let db = store.clone();
     let next = blocking(move || {
-        let result = worker(scheduled_input(&source.data, &job))?;
+        let mut input = scheduled_input(&source.data, &job);
+        if job["privateCalendar"] == true {
+            input["google"] = google(field(&job, "id"))
+                .ok_or(Conflict("Private calendar access unavailable."))?;
+        }
+        let result = worker(input)?;
         db.mutate(|d| {
             if !valid(d, &job) {
                 return Ok(Value::Null);
@@ -349,6 +380,9 @@ async fn run(store: Arc<Store>, config: Value) -> Result<()> {
             saved["imports"] = reconcile(d, &job, &result, &user, Utc::now().timestamp_millis())?;
             if let Some(cache) = result.get("calendarCache") {
                 saved["calendarCache"] = cache.clone();
+            }
+            if let Some(start) = result.get("lastDraftStart") {
+                saved["lastDraftStart"] = start.clone();
             }
             saved["brief"] = result["brief"].clone();
             if let Some(recap) = result.get("recap") {
@@ -381,7 +415,7 @@ async fn run(store: Arc<Store>, config: Value) -> Result<()> {
                 && time(&run["completedAt"])
                     .is_some_and(|at| Utc::now().timestamp_millis() - at < 7_200_000)
         });
-        if recent {
+        if recent || !crate::cad::onshape::scheduled_due(reference) {
             return Ok(());
         }
         let (_, Json(response)) = crate::cad::onshape::import(
